@@ -36,6 +36,11 @@ try:
     from backend.tools.base import BaseTool
     from backend.tools.registry import ToolRegistry
     from backend.agent.policy import PolicyEngine
+    from backend.agent.workflow_context import (
+        normalize_research_results,
+        synthesize_channel_content,
+        sanitize_untrusted_web_content,
+    )
 except ImportError:
     from core.contracts import (
         Task,
@@ -54,6 +59,11 @@ except ImportError:
     from tools.base import BaseTool
     from tools.registry import ToolRegistry
     from policy import PolicyEngine
+    from workflow_context import (
+        normalize_research_results,
+        synthesize_channel_content,
+        sanitize_untrusted_web_content,
+    )
 
 
 def sanitize_state_value(val: Any, depth: int = 0) -> Any:
@@ -92,6 +102,7 @@ class CortexAgentState(TypedDict, total=False):
     verification: Optional[Dict[str, Any]]
     all_evidence: List[str]
     final_data: Dict[str, Any]
+    workflow_context: Optional[Dict[str, Any]]
     error: Optional[str]
     recovery_attempts: int
     max_retries: int
@@ -124,9 +135,11 @@ class LangGraphExecutionEngine:
         policy_engine: PolicyEngine,
         checkpointer: Any = None,
         db_path: Optional[str] = None,
+        model_caller: Optional[Callable[[str, int], str]] = None,
     ) -> None:
         self.registry = registry
         self.policy = policy_engine
+        self.model_caller = model_caller
         self._checkpointer = checkpointer or self._init_checkpointer(db_path)
         self._compiled_graph = self._build_graph().compile(checkpointer=self._checkpointer)
 
@@ -286,8 +299,59 @@ class LangGraphExecutionEngine:
             step_cmd = TaskCommand.UNKNOWN
 
         step_inputs = dict(step.get("inputs") or {})
+        wf_ctx = (
+            state.get("workflow_context")
+            or (state.get("final_data") or {}).get("workflow_context")
+            or (state.get("params") or {}).get("workflow_context")
+            or {}
+        )
+
         # Context propagation across sequential steps in multi-step plans
-        if step_cmd in (TaskCommand.WRITE_FILE, TaskCommand.CREATE_DOCUMENT) and (not step_inputs.get("content") or step_inputs.get("content") == "Cortex execution verified." or "placeholder" in step_inputs.get("content", "").lower() or len(step_inputs.get("content", "")) < 100):
+        if wf_ctx and wf_ctx.get("has_results"):
+            wf_query = str(wf_ctx.get("query") or "").strip()
+            if step_cmd == TaskCommand.WRITE_NOTE:
+                curr_body = step_inputs.get("body", "")
+                if not curr_body or len(curr_body) < 30 or any(w in curr_body.lower() for w in ("findings", "cortex note", "summary", "notes", "note")):
+                    notes_data = wf_ctx.get("notes_content") or {}
+                    step_inputs["title"] = step_inputs.get("title") or notes_data.get("title") or f"Research: {wf_query.title()}"
+                    step_inputs["body"] = notes_data.get("body") or wf_ctx.get("summary") or "Research findings compiled."
+                    step["inputs"] = dict(step_inputs)
+
+            elif step_cmd in (TaskCommand.DRAFT_MAIL, TaskCommand.SEND_MAIL):
+                curr_body = step_inputs.get("formatted_body") or step_inputs.get("body", "")
+                if not curr_body or len(curr_body) < 50 or any(w in curr_body.lower() for w in ("summariz", "email body", "research findings")):
+                    mail_data = wf_ctx.get("mail_content") or {}
+                    step_inputs["subject"] = step_inputs.get("subject") or mail_data.get("subject") or f"Research Summary: {wf_query.title()}"
+                    step_inputs["body"] = mail_data.get("body") or wf_ctx.get("summary") or "Please find the research summary attached."
+                    step_inputs["formatted_body"] = step_inputs["body"]
+                    step["inputs"] = dict(step_inputs)
+
+            elif step_cmd in (TaskCommand.DRAFT_WHATSAPP, TaskCommand.SEND_WHATSAPP) or (
+                step_cmd == TaskCommand.SEND_MESSAGE and step_inputs.get("channel") == "whatsapp"
+            ):
+                curr_body = step_inputs.get("formatted_body") or step_inputs.get("body", "")
+                if not curr_body or len(curr_body) < 30 or any(w in curr_body.lower() for w in ("informing", "shared", "hello", "check this", "update")):
+                    wa_data = wf_ctx.get("whatsapp_content") or {}
+                    step_inputs["body"] = wa_data.get("body") or f"Hi! Here is a quick update on {wf_query}: findings have been saved."
+                    step_inputs["formatted_body"] = step_inputs["body"]
+                    step["inputs"] = dict(step_inputs)
+
+            elif step_cmd in (TaskCommand.WRITE_FILE, TaskCommand.CREATE_DOCUMENT) and (
+                not step_inputs.get("content")
+                or step_inputs.get("content") == "Cortex execution verified."
+                or "placeholder" in step_inputs.get("content", "").lower()
+                or len(step_inputs.get("content", "")) < 100
+            ):
+                notes_data = wf_ctx.get("notes_content") or {}
+                step_inputs["content"] = notes_data.get("body") or wf_ctx.get("summary") or "Research Report"
+                step["inputs"] = dict(step_inputs)
+
+        elif step_cmd in (TaskCommand.WRITE_FILE, TaskCommand.CREATE_DOCUMENT) and (
+            not step_inputs.get("content")
+            or step_inputs.get("content") == "Cortex execution verified."
+            or "placeholder" in step_inputs.get("content", "").lower()
+            or len(step_inputs.get("content", "")) < 100
+        ):
             prev_result = state.get("final_response") or (state.get("all_evidence", [])[-1] if state.get("all_evidence") else "")
             if not prev_result:
                 tool_res = state.get("tool_result") or {}
@@ -344,6 +408,9 @@ class LangGraphExecutionEngine:
         # Trigger official LangGraph interrupt
         interrupt_payload = {
             "task_id": state.get("task_id"),
+            "step_index": state.get("current_step_index", 0),
+            "step_id": step.get("id"),
+            "command": step.get("command"),
             "action": action_desc,
             "tool": step.get("tool"),
             "inputs": sanitize_state_value(step.get("inputs")),
@@ -539,12 +606,29 @@ class LangGraphExecutionEngine:
             idempotency_key = self.policy.compute_idempotency_key(step_cmd, step.get("inputs", {}))
             self.policy.mark_execution_completed(idempotency_key, "completed")
 
+            wf_ctx = dict(state.get("workflow_context") or final_data.get("workflow_context") or {})
+            if step_cmd == TaskCommand.WEB_SEARCH:
+                raw_results = (tool_res.get("data") or {}).get("results") or final_data.get("results") or []
+                s_query = (step.get("inputs") or {}).get("query") or (tool_res.get("data") or {}).get("query") or state.get("goal") or "Research"
+                norm_ctx = normalize_research_results(raw_results, query=s_query, goal=state.get("goal", ""))
+                model_fn = getattr(self, "model_caller", None)
+                norm_ctx["notes_content"] = synthesize_channel_content(norm_ctx, "notes", model_caller=model_fn)
+                norm_ctx["mail_content"] = synthesize_channel_content(norm_ctx, "mail", model_caller=model_fn)
+                norm_ctx["whatsapp_content"] = synthesize_channel_content(norm_ctx, "whatsapp", model_caller=model_fn)
+                norm_ctx["summary"] = norm_ctx["notes_content"]["body"]
+                wf_ctx.update(norm_ctx)
+                final_data["workflow_context"] = wf_ctx
+
             return {
                 "current_step_index": idx + 1,
                 "steps": steps,
                 "all_evidence": all_evidence,
                 "final_data": final_data,
+                "workflow_context": wf_ctx if wf_ctx else state.get("workflow_context"),
                 "recovery_attempts": 0,
+                "approval_granted": False,
+                "needs_approval": False,
+                "approval_hash": None,
                 "final_response": resp_msg,
                 "status": TaskStatus.EXECUTING.value,
             }
@@ -782,6 +866,7 @@ class LangGraphExecutionEngine:
             "verification": None,
             "all_evidence": [],
             "final_data": {},
+            "workflow_context": sanitize_state_value(dict(task.params.get("workflow_context") or {})),
             "error": None,
             "recovery_attempts": 0,
             "max_retries": 1,
@@ -809,6 +894,17 @@ class LangGraphExecutionEngine:
                 # Check for LangGraph interrupt at chunk level
                 if "__interrupt__" in chunk:
                     task.status = TaskStatus.WAITING_APPROVAL
+                    paused_idx = final_state.get("current_step_index", 0)
+                    curr_step = final_state.get("current_step") or {}
+                    task.params["paused_step_index"] = paused_idx
+                    if curr_step.get("id"):
+                        task.params["paused_step_id"] = curr_step.get("id")
+                    if curr_step.get("command"):
+                        task.params["paused_step_command"] = curr_step.get("command")
+                    if final_state.get("workflow_context"):
+                        task.params["workflow_context"] = final_state["workflow_context"]
+                    if effective_plan and paused_idx < len(effective_plan.steps) and curr_step.get("inputs"):
+                        effective_plan.steps[paused_idx].inputs.update(curr_step["inputs"])
                     task.add_event("awaiting_approval", "Action paused at LangGraph approval gate.")
                     if on_progress:
                         on_progress("waiting_approval", "Approval required to proceed.")
@@ -842,6 +938,17 @@ class LangGraphExecutionEngine:
                         st_check = self._compiled_graph.get_state(config)
                         if st_check.tasks and any(t.interrupts for t in st_check.tasks):
                             task.status = TaskStatus.WAITING_APPROVAL
+                            paused_idx = final_state.get("current_step_index", 0)
+                            curr_step = final_state.get("current_step") or {}
+                            task.params["paused_step_index"] = paused_idx
+                            if curr_step.get("id"):
+                                task.params["paused_step_id"] = curr_step.get("id")
+                            if curr_step.get("command"):
+                                task.params["paused_step_command"] = curr_step.get("command")
+                            if final_state.get("workflow_context"):
+                                task.params["workflow_context"] = final_state["workflow_context"]
+                            if effective_plan and paused_idx < len(effective_plan.steps) and curr_step.get("inputs"):
+                                effective_plan.steps[paused_idx].inputs.update(curr_step["inputs"])
                             task.add_event("awaiting_approval", "Action paused at LangGraph approval gate.")
                             if on_progress:
                                 on_progress("waiting_approval", "Approval required to proceed.")
@@ -906,6 +1013,10 @@ class LangGraphExecutionEngine:
 
                         last_ver = task.verifications[-1] if task.verifications else VerificationResult(verified=True, evidence="")
                         if last_ver.verified:
+                            if task.plan and task.plan.steps:
+                                step_idx_done = max(0, int(final_state.get("current_step_index", 1)) - 1)
+                                if step_idx_done < len(task.plan.steps):
+                                    task.plan.steps[step_idx_done].status = "completed"
                             cmd_val = curr_step.get("command") or task.command.value
                             step_inputs = dict(curr_step.get("inputs") or {})
                             app_name = step_inputs.get("appName") or step_inputs.get("params", {}).get("appName") or ""
@@ -958,6 +1069,8 @@ class LangGraphExecutionEngine:
             task.status = TaskStatus.COMPLETED if state_status == "completed" else TaskStatus.FAILED
 
         task.result = final_state.get("final_response") or task.result or "Task executed successfully."
+        if final_state.get("workflow_context"):
+            task.params["workflow_context"] = final_state["workflow_context"]
         if final_state.get("error"):
             task.error = final_state["error"]
 
@@ -1015,6 +1128,13 @@ class LangGraphExecutionEngine:
             for chunk in self._compiled_graph.stream(resume_cmd, config=config, stream_mode="updates"):
                 if "__interrupt__" in chunk:
                     task.status = TaskStatus.WAITING_APPROVAL
+                    paused_idx = final_state.get("current_step_index", 0)
+                    curr_step = final_state.get("current_step") or {}
+                    task.params["paused_step_index"] = paused_idx
+                    if curr_step.get("id"):
+                        task.params["paused_step_id"] = curr_step.get("id")
+                    if curr_step.get("command"):
+                        task.params["paused_step_command"] = curr_step.get("command")
                     task.add_event("awaiting_approval", "Action paused at LangGraph approval gate.")
                     if on_progress:
                         on_progress("waiting_approval", "Approval required to proceed.")
@@ -1092,6 +1212,10 @@ class LangGraphExecutionEngine:
 
                         last_ver = task.verifications[-1] if task.verifications else VerificationResult(verified=True, evidence="")
                         if last_ver.verified:
+                            if task.plan and task.plan.steps:
+                                step_idx_done = max(0, int(final_state.get("current_step_index", 1)) - 1)
+                                if step_idx_done < len(task.plan.steps):
+                                    task.plan.steps[step_idx_done].status = "completed"
                             cmd_val = curr_step.get("command") or task.command.value
                             step_inputs = dict(curr_step.get("inputs") or {})
                             app_name = step_inputs.get("appName") or step_inputs.get("params", {}).get("appName") or ""
@@ -1125,13 +1249,16 @@ class LangGraphExecutionEngine:
                         task.add_event("retrying", f"Attempting safe retry ({att})...")
 
             duration_ms = (time.time() - start_time) * 1000
-            state_status = final_state.get("status", TaskStatus.COMPLETED.value)
+            default_status = TaskStatus.COMPLETED.value if approved else TaskStatus.CANCELLED.value
+            state_status = final_state.get("status", default_status)
             try:
                 task.status = TaskStatus(state_status)
             except ValueError:
                 task.status = TaskStatus.COMPLETED if state_status == "completed" else TaskStatus.FAILED
 
             task.result = final_state.get("final_response") or task.result or "Resumed task completed."
+            if final_state.get("workflow_context"):
+                task.params["workflow_context"] = final_state["workflow_context"]
             if final_state.get("error"):
                 task.error = final_state["error"]
 

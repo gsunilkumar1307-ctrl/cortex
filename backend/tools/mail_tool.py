@@ -28,7 +28,7 @@ from .base import BaseTool
 class MailTool(BaseTool):
     """Universal Mail Tool for reading, drafting, and sending emails with strict verification."""
 
-    def __init__(self, mail_automation: Any = None, automation: Any = None) -> None:
+    def __init__(self, mail_automation: Any = None, automation: Any = None, task_store: Any = None) -> None:
         super().__init__(
             name="mail_tool",
             description="Interacts with Apple Mail for reading, drafting, searching, and sending emails.",
@@ -36,12 +36,16 @@ class MailTool(BaseTool):
             command=TaskCommand.SEND_MAIL,
             irreversible=True,  # Sending email is irreversible!
         )
+        self.task_store = task_store
+        self.automation = automation
         if mail_automation:
             self.mail = mail_automation
         elif automation:
             self.mail = getattr(automation, "mail", getattr(automation, "_get_mail", lambda: None)())
         else:
             self.mail = None
+        if self.mail and getattr(self.mail, "task_store", None) is None and task_store is not None:
+            self.mail.task_store = task_store
 
     def set_mail_automation(self, mail_automation: Any) -> None:
         self.mail = mail_automation
@@ -65,6 +69,12 @@ class MailTool(BaseTool):
                 error="AdapterMissing",
                 duration_ms=(time.time() - start_time) * 1000,
             )
+
+        approved_hash = inputs.get("approved_hash") or inputs.get("approval_hash") or inputs.get("payload_hash")
+        task_id = inputs.get("task_id")
+        draft_version = inputs.get("draft_version")
+        in_reply_to = inputs.get("in_reply_to")
+        references = inputs.get("references")
 
         def _call_adapter(func: Any, **kw: Any) -> dict[str, Any]:
             import inspect
@@ -116,11 +126,33 @@ class MailTool(BaseTool):
             )
 
         elif action == "send_mail":
+            if not approved_hash:
+                duration_ms = (time.time() - start_time) * 1000
+                return ExecutionResult(
+                    step_id=inputs.get("step_id", "send-step"),
+                    ok=False,
+                    message="Security policy violation: explicit cryptographic approval token is required before sending email.",
+                    error="APPROVAL_REQUIRED",
+                    duration_ms=duration_ms,
+                )
+            if not task_id:
+                duration_ms = (time.time() - start_time) * 1000
+                return ExecutionResult(
+                    step_id=inputs.get("step_id", "send-step"),
+                    ok=False,
+                    message="Security policy violation: task_id is mandatory to verify approval record.",
+                    error="APPROVAL_REQUIRED",
+                    duration_ms=duration_ms,
+                )
+
             # Check durable TaskStore idempotency if task_store is accessible
             task_store = getattr(self, "task_store", None)
             if not task_store and hasattr(self.mail, "task_store"):
                 task_store = getattr(self.mail, "task_store")
-            payload_hash = inputs.get("approval_hash") or inputs.get("payload_hash")
+            if self.mail and getattr(self.mail, "task_store", None) is None and task_store is not None:
+                self.mail.task_store = task_store
+
+            payload_hash = approved_hash
             if task_store and payload_hash:
                 is_dup, dup_reason, _ = task_store.check_mail_send_duplicate(payload_hash)
                 if is_dup:
@@ -134,7 +166,39 @@ class MailTool(BaseTool):
                     )
 
             try:
-                res = _call_adapter(self.mail.send_mail, account=account, attachments=attachments, cc=cc, bcc=bcc)
+                # Prefer DeviceAutomation.execute(SEND_MAIL) if available to route through CUA Driver on macOS
+                if self.automation and hasattr(self.automation, "execute"):
+                    send_params = {
+                        "recipient": recipient,
+                        "subject": subject,
+                        "body": body,
+                        "account": account,
+                        "attachments": attachments,
+                        "cc": cc,
+                        "bcc": bcc,
+                        "approved_hash": approved_hash,
+                        "task_id": task_id,
+                        "draft_version": draft_version,
+                        "in_reply_to": in_reply_to,
+                        "references": references,
+                        "draft_id": inputs.get("draft_id", ""),
+                        "draft_identity": inputs.get("draft_identity"),
+                    }
+                    da_res = self.automation.execute(TaskCommand.SEND_MAIL, send_params)
+                    res = {"ok": da_res.ok, "message": da_res.message, "data": da_res.data}
+                else:
+                    res = _call_adapter(
+                        self.mail.send_mail,
+                        account=account,
+                        attachments=attachments,
+                        cc=cc,
+                        bcc=bcc,
+                        approved_hash=approved_hash,
+                        task_id=task_id,
+                        draft_version=draft_version,
+                        in_reply_to=in_reply_to,
+                        references=references,
+                    )
             except Exception as e:
                 duration_ms = (time.time() - start_time) * 1000
                 return ExecutionResult(
@@ -149,8 +213,8 @@ class MailTool(BaseTool):
                 step_id=inputs.get("step_id", "send-step"),
                 ok=res.get("ok", False),
                 message=res.get("message", ""),
-                data=res.get("data", {}),
-                error=None if res.get("ok") else res.get("message"),
+                data=res.get("data", {}) if res.get("ok") else res,
+                error=None if res.get("ok") else (res.get("error") or res.get("message")),
                 duration_ms=duration_ms,
             )
 
@@ -339,11 +403,12 @@ class MailTool(BaseTool):
         recipient = inputs.get("recipient_email") or inputs.get("recipient", "")
 
         if not execution_result.ok:
+            msg = execution_result.message or execution_result.error or "Unknown error"
             return VerificationResult(
                 verified=False,
                 confidence=1.0,
-                evidence=f"Execution failed: {execution_result.error or execution_result.message}",
-                error=execution_result.error,
+                evidence=f"Execution failed: {msg}",
+                error=execution_result.error or msg,
             )
 
         if action in ("draft_mail", "update_draft"):

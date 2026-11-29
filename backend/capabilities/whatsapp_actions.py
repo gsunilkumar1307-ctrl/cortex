@@ -891,6 +891,9 @@ class WhatsAppDesktopAdapter:
         """Prepares text in the composer for visual review."""
         if self.mock_mode:
             self._mock_conversation["composerText"] = text
+            self._mock_conversation["isOpen"] = True
+            self._mock_conversation["title"] = recipient
+            self._mock_conversation["phone"] = phone
             return {
                 "ok": True,
                 "status": "prepared",
@@ -960,6 +963,14 @@ class WhatsAppDesktopAdapter:
         If automated keystroke dispatch is disabled (default in live mode), requires user manual send.
         """
         # Cryptographic check
+        if not approved_hash:
+            attempt.status = "aborted"
+            attempt.observed_outcome = "approval_required"
+            return {
+                "ok": False,
+                "status": "aborted",
+                "error": "Security failure: cryptographic approval token is required before sending WhatsApp message.",
+            }
         if attempt.payload_hash != approved_hash:
             attempt.status = "aborted"
             attempt.observed_outcome = "hash_mismatch"
@@ -1089,8 +1100,8 @@ class WhatsAppAutomation:
         self.attempts: dict[str, WhatsAppSendAttempt] = {}
         self.task_store = task_store
         is_live = (os.getenv("CORTEX_WHATSAPP_LIVE", "0") == "1")
-        self.mock_mode: bool = False if is_live else (os.getenv("CORTEX_WHATSAPP_MOCK", "0") == "1")
-        self.adapter = adapter or WhatsAppDesktopAdapter(mock_mode=self.mock_mode or (bool(os.getenv("PYTEST_CURRENT_TEST")) and not is_live))
+        self.mock_mode: bool = False if is_live else (self.dry_run or os.getenv("CORTEX_WHATSAPP_MOCK", "0") == "1" or bool(os.getenv("PYTEST_CURRENT_TEST")))
+        self.adapter = adapter or WhatsAppDesktopAdapter(mock_mode=self.mock_mode)
 
     def is_whatsapp_installed(self) -> bool:
         return self.adapter.is_whatsapp_installed()
@@ -1173,6 +1184,13 @@ class WhatsAppAutomation:
                 "ok": False,
                 "status": "aborted",
                 "message": "Cannot send: task was designated as draft-only ('Draft only — not sent').",
+            }
+
+        if not approved_hash:
+            return {
+                "ok": False,
+                "status": "aborted",
+                "message": "Security policy violation: cryptographic approval token is required before sending WhatsApp message.",
             }
 
         clean_phone = re.sub(r"[^\d+]", "", phone)

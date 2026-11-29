@@ -59,9 +59,13 @@ class NotesAdapter(ApplicationAdapter):
         self._active_note_title: str | None = None
         self._simulated_window_open: bool = False
 
-    def _apple_string(self, s: str) -> str:
+    def _apple_string(self, s: Any) -> str:
         """Escapes a Python string for safe AppleScript string literals."""
-        return json.dumps(s)
+        if s is None:
+            return '""'
+        val = str(s).replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+        val = val.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + val + '"'
 
     # ── 1. Application Lifecycle ───────────────────────────────────────────
 
@@ -571,7 +575,11 @@ class NotesAdapter(ApplicationAdapter):
                 set body of targetNote to {self._apple_string(clean_body)}
                 return "UPDATED<|SEP|>" & (name of targetNote)
             else
-                set newN to make new note at folder "Notes" with properties {{name:{self._apple_string(title)}, body:{self._apple_string(clean_body)}}}
+                try
+                    set newN to make new note at default account with properties {{name:{self._apple_string(title)}, body:{self._apple_string(clean_body)}}}
+                on error
+                    set newN to make new note with properties {{name:{self._apple_string(title)}, body:{self._apple_string(clean_body)}}}
+                end try
                 return "CREATED<|SEP|>" & (name of newN)
             end if
         end tell

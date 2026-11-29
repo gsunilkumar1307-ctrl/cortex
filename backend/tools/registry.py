@@ -53,7 +53,7 @@ class ToolRegistry:
 
     def _register_universal_tools(self) -> None:
         mail_auto = getattr(self.automation, "_get_mail", lambda: None)() if self.automation else None
-        self.register_instance(MailTool(mail_automation=mail_auto))
+        self.register_instance(MailTool(mail_automation=mail_auto, automation=self.automation))
         self.register_instance(FileTool(automation=self.automation))
         self.register_instance(DesktopTool(automation=self.automation))
         self.register_instance(BrowserTool(automation=self.automation))

@@ -1,4 +1,15 @@
 from __future__ import annotations
+import os
+from pathlib import Path
+
+# Ensure persistent .env configuration is loaded if not already present in environment
+try:
+    from dotenv import load_dotenv
+    _env_file = Path(__file__).resolve().parents[2] / ".env"
+    if _env_file.is_file():
+        load_dotenv(_env_file, override=False)
+except Exception:
+    pass
 
 try:
     from backend.core.contracts import RiskLevel, TaskCommand
@@ -127,12 +138,11 @@ def classify_command(command: TaskCommand, intent: str) -> tuple[RiskLevel, bool
 def is_real_email_send_allowed() -> bool:
     """
     Mandatory safety gate: Outbound real email transmission is permitted ONLY when
-    os.getenv("CORTEX_ALLOW_REAL_EMAIL_SEND", "").strip() == "1".
+    os.getenv("CORTEX_ALLOW_REAL_EMAIL_SEND", "").strip().strip("'\"") == "1".
 
     All other values (unset, empty string, '0', 'false', 'False', 'no', 'off',
     'true', 'yes', etc.) evaluate to False (BLOCK).
     """
-    import os
-    return os.getenv("CORTEX_ALLOW_REAL_EMAIL_SEND", "").strip() == "1"
+    return os.getenv("CORTEX_ALLOW_REAL_EMAIL_SEND", "").strip().strip("'\"") == "1"
 
 

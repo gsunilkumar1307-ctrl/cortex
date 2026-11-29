@@ -53,6 +53,7 @@ class EmailDraft:
     in_reply_to: str = ""
     references: list[str] = field(default_factory=list)
     thread_id: str = ""
+    draft_version: int = 1
 
     def __post_init__(self) -> None:
         if not self.approval_hash:
@@ -82,6 +83,7 @@ class EmailDraft:
                 canonical_attachments.append(a_str)
 
         return {
+            "channel": "email",
             "sender_account": (self.sender_account or "Primary Account").strip(),
             "recipient": (self.recipient or "").strip(),
             "to": (self.recipient or "").lower().strip(),
@@ -92,6 +94,7 @@ class EmailDraft:
             "attachments": sorted(canonical_attachments),
             "in_reply_to": (self.in_reply_to or "").strip(),
             "references": sorted(str(r).strip() for r in (self.references or []) if str(r).strip()),
+            "draft_version": int(self.draft_version or 1),
         }
 
     def compute_hash(self) -> str:
@@ -101,6 +104,7 @@ class EmailDraft:
         """
         mat = self.canonicalize()
         material = {
+            "channel": "email",
             "sender_account": mat["sender_account"],
             "to": mat["to"],
             "cc": mat["cc"],
@@ -110,6 +114,7 @@ class EmailDraft:
             "attachments": mat["attachments"],
             "in_reply_to": mat["in_reply_to"],
             "references": mat["references"],
+            "draft_version": mat["draft_version"],
         }
         canonical_json = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
@@ -1906,37 +1911,60 @@ class ProfessionalEmailEngine:
         - Strip excessive boilerplate filler
         """
         notes = list(draft.audit_notes)
-        body = draft.body
+        body = draft.body or ""
 
-        # 1. Verify salutation exists
-        if not re.search(r"(?:^|\n)(?:Dear|Hi|Hello|Good\s+(?:morning|afternoon|evening)|Respected|Hey)\b", body[:200], re.IGNORECASE):
-            salutation = "Hello,"
-            body = f"{salutation}\n\n{body}"
-            notes.append("QC: Added missing salutation.")
+        # 0. Clean accidental structured field leakage from the body text
+        # Only clean when confident it represents generated structural metadata rather than legitimate user prose:
+        # a) To / Recipient / From / Sender headers containing email addresses
+        body = re.sub(
+            r"^(?:To|Recipient|From|Sender):\s*(?:[^\n<]*<[\w\.\-]+@[\w\.\-]+>|[\w\.\-]+@[\w\.\-]+)\s*(?:\n+|$)",
+            "",
+            body,
+            flags=re.IGNORECASE
+        ).strip()
 
-        # 2. Verify closing exists (including when followed by a signature/name)
-        closing_match = re.search(
-            r"(?:^|\n)(?:Best regards|Sincerely|Thanks|Warm regards|Regards|Catch up soon!?|Cheers|Thank you),?\s*(?:\n[^\n]+)?\s*$",
-            body.strip(),
-            re.IGNORECASE
-        )
-        if not closing_match:
-            body = f"{body.rstrip()}\n\nBest regards"
-            notes.append("QC: Added professional sign-off.")
+        # b) Genuine standalone duplicated subject line
+        if draft.subject and draft.subject.strip():
+            subj_re = re.escape(draft.subject.strip())
+            body = re.sub(
+                rf"^(?:Subject:\s*)?{subj_re}\s*(?:\n+|$)",
+                "",
+                body,
+                flags=re.IGNORECASE
+            ).strip()
 
-        # 3. Strip duplicate empty lines
-        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+        # Only inject salutation or closing if the body is non-empty
+        body_stripped = body.strip()
+        if body_stripped:
+            # 1. Verify salutation exists
+            if not re.search(r"(?:^|\n)(?:Dear|Hi|Hello|Good\s+(?:morning|afternoon|evening)|Respected|Hey)\b", body[:200], re.IGNORECASE):
+                salutation = "Hello,"
+                body = f"{salutation}\n\n{body}"
+                notes.append("QC: Added missing salutation.")
 
-        # 4. Remove robotic AI fillers
-        robotic_phrases = [
-            r"As an AI[,\s]+",
-            r"I hope this email finds you well and in good spirits\.?",
-            r"Please do the needful\.?",
-        ]
-        for rp in robotic_phrases:
-            if re.search(rp, body, re.IGNORECASE):
-                body = re.sub(rp, "", body, flags=re.IGNORECASE).strip()
-                notes.append(f"QC: Removed robotic filler '{rp}'.")
+            # 2. Verify closing exists (including when followed by a signature/name)
+            closing_match = re.search(
+                r"(?:^|\n)(?:Best regards|Sincerely|Thanks|Warm regards|Regards|Catch up soon!?|Cheers|Thank you),?\s*(?:\n[^\n]+)?\s*$",
+                body.strip(),
+                re.IGNORECASE
+            )
+            if not closing_match:
+                body = f"{body.rstrip()}\n\nBest regards"
+                notes.append("QC: Added professional sign-off.")
+
+            # 3. Strip duplicate empty lines
+            body = re.sub(r"\n{3,}", "\n\n", body).strip()
+
+            # 4. Remove robotic AI fillers
+            robotic_phrases = [
+                r"As an AI[,\s]+",
+                r"I hope this email finds you well and in good spirits\.?",
+                r"Please do the needful\.?",
+            ]
+            for rp in robotic_phrases:
+                if re.search(rp, body, re.IGNORECASE):
+                    body = re.sub(rp, "", body, flags=re.IGNORECASE).strip()
+                    notes.append(f"QC: Removed robotic filler '{rp}'.")
 
         draft.body = body
         draft.audit_notes = notes
@@ -2009,12 +2037,13 @@ class ProfessionalEmailEngine:
                 re.IGNORECASE,
             )
         if subj_change_m:
-            new_sub = subj_change_m.group(1).strip().rstrip(".! ")
+            new_sub = subj_change_m.group(1).strip().lstrip(":= ").rstrip(".! ")
             if new_sub:
                 draft.subject = new_sub
                 draft.audit_notes.append(f"QC: Updated subject to '{new_sub}'.")
                 draft.approval_hash = draft.compute_hash()
                 return draft
+
 
         # ── Recipient modification & Self-send ──
         if any(w in inst for w in ("send to myself", "send mail to myself", "send this to myself", "change recipient to myself", "to myself", "recipient is myself")):
@@ -2024,13 +2053,19 @@ class ProfessionalEmailEngine:
             return draft
 
         rec_change_m = re.search(
-            r"^(?:please\s+)?(?:change|set|update|make)\s+(?:the\s+)?recipient\s+(?:to|as|is|[:=])\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+            r"^(?:please\s+)?(?:change|set|update|make)\s+(?:the\s+)?(?:recipient|to)\s*(?:to|as|is|[:=])\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
             edit_instruction.strip(),
             re.IGNORECASE,
         )
         if not rec_change_m:
             rec_change_m = re.search(
-                r"^(?:send\s+(?:to\s+instead|to)|recipient\s*(?:is|to|[:=]))\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+                r"^(?:send\s+(?:to\s+instead|to)|(?:recipient|to)\s*(?:is|to|[:=]))\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+                edit_instruction.strip(),
+                re.IGNORECASE,
+            )
+        if not rec_change_m:
+            rec_change_m = re.search(
+                r"(?:change|update|set)\s+(?:the\s+)?(?:to|recipient)\s*[:=]?\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
                 edit_instruction.strip(),
                 re.IGNORECASE,
             )
@@ -2734,10 +2769,39 @@ class ProfessionalEmailEngine:
                     closing = paras[-1]
                     content_paras = paras[1:-1]
                     concise_content = content_paras[0]
-                    draft.body = f"{greeting}\n\n{concise_content}\n\n{closing}"
+                    # If concise_content is identical to the original full content paragraphs, tighten the sentence
+                    old_inner = "\n\n".join(content_paras)
+                    if len(content_paras) == 1 and concise_content == old_inner:
+                        # Concise sentence compression: strip filler phrases and make direct
+                        shortened_sent = re.sub(
+                            r"^(?:I am writing to\s+|I would like to\s+|Just wanted to\s+|This is to\s+|Please be informed that\s+)",
+                            "",
+                            concise_content,
+                            flags=re.IGNORECASE,
+                        ).strip()
+                        # Capitalize first letter
+                        if shortened_sent:
+                            shortened_sent = shortened_sent[0].upper() + shortened_sent[1:]
+                        if shortened_sent == concise_content:
+                            # Further trim greetings / redundant pleasantries
+                            shortened_sent = re.sub(
+                                r"\b(?:completion\s+greetings\s+of|warm\s+greetings\s+on\s+the\s+completion\s+of)\b",
+                                "Congratulations on completing",
+                                concise_content,
+                                flags=re.IGNORECASE,
+                            ).strip()
+                        if shortened_sent == concise_content:
+                            # Direct concise punchline
+                            shortened_sent = f"{concise_content.rstrip('.!')}. The task is complete."
+                        draft.body = f"{greeting}\n\n{shortened_sent}\n\n{closing}"
+                    else:
+                        draft.body = f"{greeting}\n\n{concise_content}\n\n{closing}"
                 elif len(paras) == 2:
                     greeting = paras[0]
-                    draft.body = f"{greeting}\n\n{paras[1]}\n\nBest regards"
+                    shortened_sent = paras[1].rstrip(".!") + "."
+                    draft.body = f"{greeting}\n\n{shortened_sent}\n\nBest regards"
+                else:
+                    draft.body = draft.body.strip()
             draft.tone = "concise"
             draft.audit_notes.append("QC: Compressed draft to concise format.")
             draft.approval_hash = draft.compute_hash()

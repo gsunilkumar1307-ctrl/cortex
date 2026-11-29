@@ -12,5 +12,13 @@ contextBridge.exposeInMainWorld("cortexAPI", {
   },
   getWindowMode: () => ipcRenderer.invoke("get-window-mode"),
   setWindowMode: (mode) => ipcRenderer.send("set-window-mode", mode),
+  setFloatingCompact: (isCompact) => ipcRenderer.send("set-floating-compact", isCompact),
+  getFloatingCompact: () => ipcRenderer.invoke("get-floating-compact"),
+  onFloatingCompactChanged: (callback) => {
+    const listener = (event, compact) => callback(compact);
+    ipcRenderer.on("floating-compact-changed", listener);
+    return () => ipcRenderer.removeListener("floating-compact-changed", listener);
+  },
   openExternal: (url) => ipcRenderer.invoke("open-external", url),
+  copyToClipboard: (text) => ipcRenderer.invoke("copy-to-clipboard", text),
 });

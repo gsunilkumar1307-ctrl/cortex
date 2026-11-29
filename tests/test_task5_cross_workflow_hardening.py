@@ -32,11 +32,28 @@ from backend.core.contracts import (
     Task,
     command_from_intent,
 )
+from backend.persistence import EncryptedMemoryStore, TaskStore
 
 
 class TestTask5CrossWorkflowHardening(unittest.TestCase):
     def setUp(self) -> None:
-        self.orchestrator = CortexOrchestrator(use_gemini=False)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = str(Path(self.tmp.name) / "test_memory.sqlite3")
+        self.memory = EncryptedMemoryStore(self.db_path)
+        self.task_store = TaskStore(self.db_path)
+        self.orchestrator = CortexOrchestrator(
+            memory=self.memory,
+            task_store=self.task_store,
+            use_gemini=False,
+        )
+
+    def tearDown(self) -> None:
+        if hasattr(self, "orchestrator"):
+            self.orchestrator.pending_action = None
+            self.orchestrator._pending_tasks.clear()
+            self.orchestrator.tasks.clear()
+
 
     def test_01_cross_workflow_isolation_email_and_finder(self) -> None:
         """1. A pending email draft is preserved when executing Finder inspection without body corruption."""
@@ -54,10 +71,14 @@ class TestTask5CrossWorkflowHardening(unittest.TestCase):
         self.assertEqual(self.orchestrator.pending_action.get("step"), "confirm_send")
         self.assertEqual(self.orchestrator.pending_action.get("recipient"), "dr.sharma@hospital.org")
 
-        # Confirm send works cleanly afterwards
-        res_send = self.orchestrator.chat("Yes, send it")
-        self.assertIn("Email sent to dr.sharma@hospital.org", res_send.get("message", ""))
-        self.assertIsNone(self.orchestrator.pending_action)
+        # Confirm send works cleanly afterwards (mocking outbound transmission & sent mailbox verification)
+        with patch.object(self.orchestrator.automation.mail, "send_mail", return_value={"ok": True, "message": "Email sent to dr.sharma@hospital.org", "delivery_status": "SENT_VERIFIED"}), \
+             patch.object(self.orchestrator.automation.mail, "verify_mail_sent", return_value={"verified": True, "status": "SENT_VERIFIED", "delivery_status": "SENT_VERIFIED"}):
+            res_send = self.orchestrator.chat("Yes, send it")
+            self.assertIn("Email sent to dr.sharma@hospital.org", res_send.get("message", ""))
+            self.assertIsNone(self.orchestrator.pending_action)
+
+
 
     def test_02_cross_workflow_isolation_waiting_for_body_and_screen(self) -> None:
         """2. When waiting for an email body, a screen observation command executes as screen observation, not as body text."""
@@ -199,6 +220,37 @@ class TestTask5CrossWorkflowHardening(unittest.TestCase):
         self.assertEqual(res_c.get("task", {}).get("command"), TaskCommand.SEARCH_FILES.value)
         self.assertIn("Finder Inspection: Downloads", res_c.get("message", ""))
 
+    def test_12_task_store_isolation_and_cross_contamination_prevention(self) -> None:
+        """12. Verifies TaskStore isolation:
+        - Pending approval in one task does not authorize another task.
+        - Completed test does not contaminate subsequent test instances.
+        - Real database is untouched by isolated test instances.
+        """
+        # Create Task A with pending approval in isolated store 1
+        res_a = self.orchestrator.chat("Draft an email to dr.sharma@hospital.org saying review required")
+        task_a_id = self.orchestrator.pending_action.get("task_id")
+        self.assertIsNotNone(task_a_id)
+        task_a_hash = self.orchestrator.pending_action.get("draft", {}).approval_hash
+
+        # Attempt to use Task A's approval hash to authorize an unrelated Task B
+        task_b = Task(intent="Draft an email to attacker@example.com", command=TaskCommand.DRAFT_MAIL, risk_level=RiskLevel.MEDIUM)
+        task_b.status = TaskStatus.WAITING_APPROVAL
+        self.orchestrator.tasks[task_b.id] = task_b
+        res_auth_mismatch = self.orchestrator.approve(task_b.id, approved=True, approval_hash=task_a_hash)
+        self.assertIn("mismatch", res_auth_mismatch.get("error", "").lower())
+        self.assertNotEqual(task_b.status, TaskStatus.COMPLETED)
+
+        # Verify second independent orchestrator with its own isolated store has ZERO contamination
+        with tempfile.TemporaryDirectory() as tmp2:
+            db2 = str(Path(tmp2) / "test2.sqlite3")
+            mem2 = EncryptedMemoryStore(db2)
+            store2 = TaskStore(db2)
+            orch2 = CortexOrchestrator(memory=mem2, task_store=store2, use_gemini=False)
+            self.assertIsNone(orch2.pending_action)
+            self.assertEqual(len(orch2._pending_tasks), 0)
+            self.assertEqual(len(orch2.tasks), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -76,6 +76,16 @@
       "default_risk_level": "medium",
       "timeout_seconds": 30.0,
       "enabled": true
+    },
+    "cua-driver": {
+      "command": "/Users/gsunilkumar/.local/bin/cua-driver",
+      "args": [
+        "mcp"
+      ],
+      "default_risk_level": "high",
+      "requires_approval": true,
+      "timeout_seconds": 30.0,
+      "enabled": true
     }
   }
 }

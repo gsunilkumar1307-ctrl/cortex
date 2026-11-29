@@ -7,8 +7,10 @@ import {
   Volume2, VolumeX, Mail, Languages, FileEdit,
   Inbox, AtSign, Clock, AlertTriangle, Radio, Sparkles,
   Sun, Moon, Trash2, Copy, Shield, Sliders, History, Play, Pin,
-  CheckCircle2, Paperclip, Save
+  CheckCircle2, Paperclip, Save, ChevronDown, Maximize2, Minimize2
 } from "lucide-react";
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import vscDarkPlus from "react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus";
 import "./styles.css";
 
 const API = "http://127.0.0.1:8765";
@@ -17,27 +19,77 @@ const API = "http://127.0.0.1:8765";
 const cortexBridge = typeof window !== "undefined" && window.cortexAPI ? window.cortexAPI : null;
 const ipc = typeof window !== "undefined" && window.require ? window.require("electron").ipcRenderer : null;
 
+// ─── Universal Secure Clipboard Write ─────────────────────────────────────────
+async function writeTextToClipboard(text) {
+  if (typeof text !== "string") return false;
+
+  // 1. Electron Preload Bridge (Primary for Desktop App)
+  if (cortexBridge && typeof cortexBridge.copyToClipboard === "function") {
+    try {
+      const ok = await cortexBridge.copyToClipboard(text);
+      if (ok) return true;
+    } catch (_) { }
+  }
+
+  // 2. Direct ipcRenderer fallback if available
+  if (ipc && typeof ipc.invoke === "function") {
+    try {
+      const ok = await ipc.invoke("copy-to-clipboard", text);
+      if (ok) return true;
+    } catch (_) { }
+  }
+
+  // 3. Web Standard Clipboard API
+  if (typeof navigator !== "undefined" && navigator?.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) { }
+  }
+
+  // 4. ExecCommand fallback for restricted browser/iframe contexts
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.top = "0";
+      textarea.style.left = "0";
+      textarea.style.opacity = "0";
+      textarea.style.pointerEvents = "none";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const success = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      if (success) return true;
+    } catch (_) { }
+  }
+
+  return false;
+}
+
 // ─── Language metadata ────────────────────────────────────────────────────────
 const LANG_META = {
-  kn: { label: "ಕನ್ನಡ",  flag: "🇮🇳", name: "Kannada", bcp: "kn-IN" },
-  hi: { label: "हिन्दी",  flag: "🇮🇳", name: "Hindi",   bcp: "hi-IN" },
-  ta: { label: "தமிழ்",   flag: "🇮🇳", name: "Tamil",   bcp: "ta-IN" },
-  te: { label: "తెలుగు",  flag: "🇮🇳", name: "Telugu",  bcp: "te-IN" },
-  en: { label: "English", flag: "🌐", name: "English",  bcp: "en-US" },
+  kn: { label: "ಕನ್ನಡ", flag: "🇮🇳", name: "Kannada", bcp: "kn-IN" },
+  hi: { label: "हिन्दी", flag: "🇮🇳", name: "Hindi", bcp: "hi-IN" },
+  ta: { label: "தமிழ்", flag: "🇮🇳", name: "Tamil", bcp: "ta-IN" },
+  te: { label: "తెలుగు", flag: "🇮🇳", name: "Telugu", bcp: "te-IN" },
+  en: { label: "English", flag: "🌐", name: "English", bcp: "en-US" },
 };
 
 // ─── Command Palette Items ───────────────────────────────────────────────────
 const PALETTE_COMMANDS = [
-  { id: "mail_summary", icon: Inbox,     label: "Summarize my emails",      hint: "Mail AI" },
-  { id: "mail_draft",   icon: FileEdit,  label: "Draft an email",           hint: "Apple Mail" },
-  { id: "settings",     icon: Settings,  label: "Open Settings",            hint: "⌘," },
-  { id: "clear_history",icon: History,   label: "Clear Conversation History",hint: "New Session" },
-  { id: "vision",       icon: Eye,       label: "Look at my screen",        hint: "Screen vision" },
-  { id: "browse",       icon: Compass,   label: "Open URL in browser",      hint: "Web automate" },
-  { id: "search",       icon: Globe,     label: "Search the web",           hint: "Ask Cortex" },
-  { id: "run",          icon: Terminal,  label: "Run terminal command",     hint: "Automate" },
-  { id: "open",         icon: Folder,    label: "Open file or app",         hint: "Navigate" },
-  { id: "automate",     icon: Zap,       label: "Automate a task",          hint: "System control" },
+  { id: "mail_summary", icon: Inbox, label: "Summarize my emails", hint: "Mail AI" },
+  { id: "mail_draft", icon: FileEdit, label: "Draft an email", hint: "Apple Mail" },
+  { id: "settings", icon: Settings, label: "Open Settings", hint: "⌘," },
+  { id: "clear_history", icon: History, label: "Clear Conversation History", hint: "New Session" },
+  { id: "vision", icon: Eye, label: "Look at my screen", hint: "Screen vision" },
+  { id: "browse", icon: Compass, label: "Open URL in browser", hint: "Web automate" },
+  { id: "search", icon: Globe, label: "Search the web", hint: "Ask Cortex" },
+  { id: "run", icon: Terminal, label: "Run terminal command", hint: "Automate" },
+  { id: "open", icon: Folder, label: "Open file or app", hint: "Navigate" },
+  { id: "automate", icon: Zap, label: "Automate a task", hint: "System control" },
 ];
 
 // ─── Language Badge ───────────────────────────────────────────────────────────
@@ -53,6 +105,237 @@ function LanguageBadge({ lang }) {
   );
 }
 
+// ─── Code Block Component with Universal Syntax Highlighting & Copy Button ──
+const CODE_LANG_MAP = {
+  // Python
+  py: "python",
+  python: "python",
+  py3: "python",
+  python3: "python",
+
+  // JavaScript / TypeScript / Web Scripting
+  js: "javascript",
+  javascript: "javascript",
+  jsx: "jsx",
+  mjs: "javascript",
+  cjs: "javascript",
+  ts: "typescript",
+  typescript: "typescript",
+  tsx: "tsx",
+
+  // JVM Languages
+  java: "java",
+  kotlin: "kotlin",
+  kt: "kotlin",
+  kts: "kotlin",
+  scala: "scala",
+  groovy: "groovy",
+
+  // C / C++ / C# / Systems
+  c: "c",
+  h: "c",
+  cpp: "cpp",
+  "c++": "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  cs: "csharp",
+  csharp: "csharp",
+  "c#": "csharp",
+  rust: "rust",
+  rs: "rust",
+  go: "go",
+  golang: "go",
+  swift: "swift",
+  dart: "dart",
+
+  // Dynamic / Scripting Languages
+  php: "php",
+  phtml: "php",
+  ruby: "ruby",
+  rb: "ruby",
+  perl: "perl",
+  pl: "perl",
+  lua: "lua",
+  r: "r",
+  elixir: "elixir",
+  ex: "elixir",
+  exs: "elixir",
+  clojure: "clojure",
+  clj: "clojure",
+
+  // Shells & CLI
+  sh: "bash",
+  bash: "bash",
+  shell: "bash",
+  zsh: "bash",
+  powershell: "powershell",
+  ps1: "powershell",
+  posh: "powershell",
+
+  // Markup & Data Serialization (Prism uses "markup" for HTML, XML, SVG)
+  html: "markup",
+  htm: "markup",
+  xhtml: "markup",
+  xml: "markup",
+  svg: "markup",
+  markup: "markup",
+  rss: "markup",
+  atom: "markup",
+  css: "css",
+  scss: "scss",
+  sass: "scss",
+  less: "less",
+  json: "json",
+  jsonc: "json",
+  json5: "json",
+  yaml: "yaml",
+  yml: "yaml",
+  toml: "toml",
+  ini: "ini",
+  sql: "sql",
+  mysql: "sql",
+  pgsql: "sql",
+  postgres: "sql",
+  postgresql: "sql",
+  plsql: "sql",
+  graphql: "graphql",
+  gql: "graphql",
+  md: "markdown",
+  markdown: "markdown",
+  docker: "docker",
+  dockerfile: "docker",
+
+  // Plaintext fallbacks
+  plaintext: "plaintext",
+  text: "plaintext",
+  txt: "plaintext",
+  plain: "plaintext",
+  raw: "plaintext",
+};
+
+function normalizeLanguage(lang) {
+  if (!lang || !lang.trim()) return "plaintext";
+  const cleaned = lang.trim().toLowerCase();
+  return CODE_LANG_MAP[cleaned] || cleaned;
+}
+
+function CodeBlock({ code, language }) {
+  // copyState: 'idle' | 'copying' | 'copied' | 'error'
+  const [copyState, setCopyState] = useState("idle");
+  const copyTimeoutRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    if (copyState === "copying") return;
+    setCopyState("copying");
+
+    try {
+      const success = await writeTextToClipboard(code);
+      if (success) {
+        setCopyState("copied");
+        if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = setTimeout(() => {
+          setCopyState("idle");
+        }, 1500);
+      } else {
+        setCopyState("error");
+        if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = setTimeout(() => {
+          setCopyState("idle");
+        }, 2000);
+      }
+    } catch (err) {
+      console.error("Failed to copy code to clipboard:", err);
+      setCopyState("error");
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+      copyTimeoutRef.current = setTimeout(() => {
+        setCopyState("idle");
+      }, 2000);
+    }
+  };
+
+  const normLang = normalizeLanguage(language);
+  const displayLang = language && language.trim() ? language.trim() : "Code";
+
+  return (
+    <div className="code-block-container">
+      <div className="code-block-header">
+        <span className="code-block-lang">{displayLang}</span>
+        <button
+          className={`code-copy-btn ${copyState === "copied" ? "code-copy-success" : ""} ${copyState === "error" ? "code-copy-error" : ""}`}
+          onClick={handleCopy}
+          type="button"
+          disabled={copyState === "copying"}
+          aria-label={
+            copyState === "copied"
+              ? "Code copied to clipboard"
+              : copyState === "error"
+                ? "Failed to copy code"
+                : "Copy code"
+          }
+          title={
+            copyState === "copied"
+              ? "Copied!"
+              : copyState === "error"
+                ? "Failed to copy"
+                : "Copy code"
+          }
+        >
+          {copyState === "copied" ? (
+            <>
+              <Check size={12} className="code-copy-icon-success" />
+              <span>Copied</span>
+            </>
+          ) : copyState === "error" ? (
+            <>
+              <X size={12} className="code-copy-icon-error" />
+              <span>Failed</span>
+            </>
+          ) : (
+            <>
+              <Copy size={12} />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <div className="code-block-content">
+        <SyntaxHighlighter
+          language={normLang}
+          style={vscDarkPlus}
+          customStyle={{
+            margin: 0,
+            padding: "12px 14px",
+            background: "#1e1e1e",
+            fontSize: "12.5px",
+            lineHeight: "1.6",
+            fontFamily: "var(--font-mono)",
+            borderRadius: 0,
+            border: "none",
+          }}
+          codeTagProps={{
+            style: {
+              fontFamily: "var(--font-mono)",
+              fontSize: "12.5px",
+              lineHeight: "1.6",
+            },
+          }}
+          wrapLongLines={false}
+          PreTag="div"
+        >
+          {code}
+        </SyntaxHighlighter>
+      </div>
+    </div>
+  );
+}
+
 // ─── Formatted Markdown & List Message ────────────────────────────────────────
 function FormattedMessage({ content }) {
   if (!content) return null;
@@ -62,7 +345,7 @@ function FormattedMessage({ content }) {
     try {
       const doc = new DOMParser().parseFromString(cleanContent, "text/html");
       cleanContent = doc.body.textContent || cleanContent;
-    } catch {}
+    } catch { }
   }
 
   // Security validation: only allow safe web link protocols (reject javascript:, file:, data:)
@@ -217,14 +500,11 @@ function FormattedMessage({ content }) {
       flushTable(idx);
       if (inCode) {
         elements.push(
-          <div key={`code-${idx}`} className="code-block-container">
-            <div className="code-block-header">
-              <span>{codeLang || "Code"}</span>
-            </div>
-            <pre className="ai-code-block">
-              <code>{codeBuffer.join("\n")}</code>
-            </pre>
-          </div>
+          <CodeBlock
+            key={`code-${idx}`}
+            code={codeBuffer.join("\n")}
+            language={codeLang}
+          />
         );
         inCode = false;
         codeBuffer = [];
@@ -278,6 +558,17 @@ function FormattedMessage({ content }) {
   });
 
   flushTable(lines.length);
+
+  // If response ended mid-code block (e.g. streaming responses), flush unclosed code block
+  if (inCode && codeBuffer.length > 0) {
+    elements.push(
+      <CodeBlock
+        key={`code-streaming-${lines.length}`}
+        code={codeBuffer.join("\n")}
+        language={codeLang}
+      />
+    );
+  }
 
   return <div className="ai-formatted-text">{elements}</div>;
 }
@@ -666,44 +957,44 @@ const REDACTED_KEYS = new Set([
 /** Maps event type → { icon, title, statusLabel, statusClass, category } */
 const EVENT_META = {
   // Email events
-  draft_prepared:         { icon: "✉️",  title: "Email Draft Prepared",              statusLabel: "Awaiting Approval", statusClass: "status-waiting",   category: "email" },
-  draft_ready:            { icon: "✉️",  title: "Email Draft Ready",                 statusLabel: "Awaiting Approval", statusClass: "status-waiting",   category: "email" },
-  draft_edited:           { icon: "✏️", title: "Email Draft Updated",               statusLabel: "Updated",           statusClass: "status-info",      category: "email" },
-  draft_deleted:          { icon: "🗑️", title: "Draft Removed",                     statusLabel: "Removed",           statusClass: "status-cancelled", category: "email" },
-  approval_granted:       { icon: "✅",  title: "Email Approved for Sending",        statusLabel: "Approved",          statusClass: "status-good",      category: "email" },
-  approval_rejected:      { icon: "❌",  title: "Email Approval Rejected",           statusLabel: "Rejected",          statusClass: "status-bad",       category: "email" },
-  approval_required:      { icon: "🔐",  title: "Approval Required",                 statusLabel: "Blocked",           statusClass: "status-waiting",   category: "email" },
-  approval_replay_rejected:{ icon:"⚠️", title: "Duplicate Approval Ignored",        statusLabel: "Skipped",           statusClass: "status-warn",      category: "email" },
-  approval_invalidated:   { icon: "⚠️", title: "Approval Invalidated",              statusLabel: "Invalidated",       statusClass: "status-warn",      category: "email" },
-  approval_expired:       { icon: "⏰",  title: "Approval Request Expired",          statusLabel: "Expired",           statusClass: "status-warn",      category: "email" },
-  mail_fetch_started:     { icon: "📥",  title: "Fetching Email Inbox",              statusLabel: "Running",           statusClass: "status-running",   category: "email" },
-  mail_fetch_completed:   { icon: "📬",  title: "Email Inbox Fetched",               statusLabel: "Completed",         statusClass: "status-good",      category: "email" },
+  draft_prepared: { icon: "✉️", title: "Email Draft Prepared", statusLabel: "Awaiting Approval", statusClass: "status-waiting", category: "email" },
+  draft_ready: { icon: "✉️", title: "Email Draft Ready", statusLabel: "Awaiting Approval", statusClass: "status-waiting", category: "email" },
+  draft_edited: { icon: "✏️", title: "Email Draft Updated", statusLabel: "Updated", statusClass: "status-info", category: "email" },
+  draft_deleted: { icon: "🗑️", title: "Draft Removed", statusLabel: "Removed", statusClass: "status-cancelled", category: "email" },
+  approval_granted: { icon: "✅", title: "Email Approved for Sending", statusLabel: "Approved", statusClass: "status-good", category: "email" },
+  approval_rejected: { icon: "❌", title: "Email Approval Rejected", statusLabel: "Rejected", statusClass: "status-bad", category: "email" },
+  approval_required: { icon: "🔐", title: "Approval Required", statusLabel: "Blocked", statusClass: "status-waiting", category: "email" },
+  approval_replay_rejected: { icon: "⚠️", title: "Duplicate Approval Ignored", statusLabel: "Skipped", statusClass: "status-warn", category: "email" },
+  approval_invalidated: { icon: "⚠️", title: "Approval Invalidated", statusLabel: "Invalidated", statusClass: "status-warn", category: "email" },
+  approval_expired: { icon: "⏰", title: "Approval Request Expired", statusLabel: "Expired", statusClass: "status-warn", category: "email" },
+  mail_fetch_started: { icon: "📥", title: "Fetching Email Inbox", statusLabel: "Running", statusClass: "status-running", category: "email" },
+  mail_fetch_completed: { icon: "📬", title: "Email Inbox Fetched", statusLabel: "Completed", statusClass: "status-good", category: "email" },
   // Task lifecycle
-  received:               { icon: "📨",  title: "Request Received",                  statusLabel: "Received",          statusClass: "status-info",      category: "system" },
-  running:                { icon: "⚡",  title: "Task Running",                      statusLabel: "Running",           statusClass: "status-running",   category: "system" },
-  executing:              { icon: "⚙️", title: "Executing Plan",                    statusLabel: "Running",           statusClass: "status-running",   category: "system" },
-  completed:              { icon: "✅",  title: "Task Completed",                    statusLabel: "Completed",         statusClass: "status-good",      category: "system" },
-  step_completed:         { icon: "✔️", title: "Step Completed",                   statusLabel: "Completed",         statusClass: "status-good",      category: "system" },
-  failed:                 { icon: "⛔",  title: "Task Failed",                       statusLabel: "Failed",            statusClass: "status-bad",       category: "system" },
-  cancelled:              { icon: "🚫",  title: "Task Cancelled",                    statusLabel: "Cancelled",         statusClass: "status-cancelled", category: "system" },
-  canceled:               { icon: "🚫",  title: "Task Cancelled",                    statusLabel: "Cancelled",         statusClass: "status-cancelled", category: "system" },
-  execution_blocked:      { icon: "🔒",  title: "Execution Blocked — Approval Required", statusLabel: "Blocked",      statusClass: "status-warn",      category: "system" },
-  need_info:              { icon: "❓",  title: "Clarification Requested",           statusLabel: "Needs Info",        statusClass: "status-waiting",   category: "system" },
-  paused_model_unavailable:{ icon:"⏸️", title: "Task Paused — AI Model Unavailable",statusLabel: "Paused",           statusClass: "status-warn",      category: "system" },
-  blocked:                { icon: "🔒",  title: "Task Blocked",                      statusLabel: "Blocked",           statusClass: "status-warn",      category: "system" },
-  sequence_paused:        { icon: "⏸️", title: "Sequence Paused",                   statusLabel: "Paused",            statusClass: "status-warn",      category: "system" },
-  capability_selected:    { icon: "🎯",  title: "Action Selected",                   statusLabel: "Running",           statusClass: "status-running",   category: "system" },
-  recovery_failed:        { icon: "⛔",  title: "Recovery Failed",                   statusLabel: "Failed",            statusClass: "status-bad",       category: "system" },
-  retrying:               { icon: "🔄",  title: "Retrying",                          statusLabel: "Running",           statusClass: "status-running",   category: "system" },
-  observed:               { icon: "👁️", title: "State Observed",                   statusLabel: "Running",           statusClass: "status-running",   category: "system" },
-  step_verified:          { icon: "🔍",  title: "Step Verified",                     statusLabel: "Verified",          statusClass: "status-good",      category: "system" },
-  verification_failed:    { icon: "⚠️", title: "Verification Failed",               statusLabel: "Unverified",        statusClass: "status-warn",      category: "system" },
-  duplicate_prevented:    { icon: "🛡️", title: "Duplicate Execution Prevented",    statusLabel: "Skipped",           statusClass: "status-info",      category: "system" },
-  cancel_ignored:         { icon: "ℹ️", title: "Cancel Ignored — Already Terminal", statusLabel: "Ignored",          statusClass: "status-info",      category: "system" },
-  language_detected:      { icon: "🌐",  title: "Language Detected",                 statusLabel: "Info",              statusClass: "status-info",      category: "system" },
+  received: { icon: "📨", title: "Request Received", statusLabel: "Received", statusClass: "status-info", category: "system" },
+  running: { icon: "⚡", title: "Task Running", statusLabel: "Running", statusClass: "status-running", category: "system" },
+  executing: { icon: "⚙️", title: "Executing Plan", statusLabel: "Running", statusClass: "status-running", category: "system" },
+  completed: { icon: "✅", title: "Task Completed", statusLabel: "Completed", statusClass: "status-good", category: "system" },
+  step_completed: { icon: "✔️", title: "Step Completed", statusLabel: "Completed", statusClass: "status-good", category: "system" },
+  failed: { icon: "⛔", title: "Task Failed", statusLabel: "Failed", statusClass: "status-bad", category: "system" },
+  cancelled: { icon: "🚫", title: "Task Cancelled", statusLabel: "Cancelled", statusClass: "status-cancelled", category: "system" },
+  canceled: { icon: "🚫", title: "Task Cancelled", statusLabel: "Cancelled", statusClass: "status-cancelled", category: "system" },
+  execution_blocked: { icon: "🔒", title: "Execution Blocked — Approval Required", statusLabel: "Blocked", statusClass: "status-warn", category: "system" },
+  need_info: { icon: "❓", title: "Clarification Requested", statusLabel: "Needs Info", statusClass: "status-waiting", category: "system" },
+  paused_model_unavailable: { icon: "⏸️", title: "Task Paused — AI Model Unavailable", statusLabel: "Paused", statusClass: "status-warn", category: "system" },
+  blocked: { icon: "🔒", title: "Task Blocked", statusLabel: "Blocked", statusClass: "status-warn", category: "system" },
+  sequence_paused: { icon: "⏸️", title: "Sequence Paused", statusLabel: "Paused", statusClass: "status-warn", category: "system" },
+  capability_selected: { icon: "🎯", title: "Action Selected", statusLabel: "Running", statusClass: "status-running", category: "system" },
+  recovery_failed: { icon: "⛔", title: "Recovery Failed", statusLabel: "Failed", statusClass: "status-bad", category: "system" },
+  retrying: { icon: "🔄", title: "Retrying", statusLabel: "Running", statusClass: "status-running", category: "system" },
+  observed: { icon: "👁️", title: "State Observed", statusLabel: "Running", statusClass: "status-running", category: "system" },
+  step_verified: { icon: "🔍", title: "Step Verified", statusLabel: "Verified", statusClass: "status-good", category: "system" },
+  verification_failed: { icon: "⚠️", title: "Verification Failed", statusLabel: "Unverified", statusClass: "status-warn", category: "system" },
+  duplicate_prevented: { icon: "🛡️", title: "Duplicate Execution Prevented", statusLabel: "Skipped", statusClass: "status-info", category: "system" },
+  cancel_ignored: { icon: "ℹ️", title: "Cancel Ignored — Already Terminal", statusLabel: "Ignored", statusClass: "status-info", category: "system" },
+  language_detected: { icon: "🌐", title: "Language Detected", statusLabel: "Info", statusClass: "status-info", category: "system" },
   // Search
-  web_search_started:     { icon: "🔍",  title: "Web Search Started",                statusLabel: "Running",           statusClass: "status-running",   category: "search" },
-  web_search_completed:   { icon: "🌐",  title: "Web Search Completed",              statusLabel: "Completed",         statusClass: "status-good",      category: "search" },
+  web_search_started: { icon: "🔍", title: "Web Search Started", statusLabel: "Running", statusClass: "status-running", category: "search" },
+  web_search_completed: { icon: "🌐", title: "Web Search Completed", statusLabel: "Completed", statusClass: "status-good", category: "search" },
 };
 
 function getEventMeta(eventType) {
@@ -1440,8 +1731,8 @@ function EmailComposerReviewCard({ task, onApproveSend, onSave, onCancel }) {
             {!recipient?.trim() && !subject?.trim()
               ? "Recipient and Subject are required before approval."
               : !recipient?.trim()
-              ? "Recipient email address is required before approval."
-              : "Email subject line is required before approval."}
+                ? "Recipient email address is required before approval."
+                : "Email subject line is required before approval."}
           </span>
         </div>
       )}
@@ -1509,13 +1800,13 @@ function EmailComposerReviewCard({ task, onApproveSend, onSave, onCancel }) {
 // ─── Edit Draft Modal (Server-Verified SHA-256) ───────────────────────────────
 function EditDraftModal({ task, onClose, onSave, onSaveAndApprove }) {
   const p = task?.params || {};
-  const [recipient, setRecipient]       = useState(p.recipient_email || p.recipient || "");
+  const [recipient, setRecipient] = useState(p.recipient_email || p.recipient || "");
   const [senderAccount, setSenderAccount] = useState(p.sender_account || p.account || "");
-  const [subject, setSubject]           = useState(p.subject || "");
-  const [cc, setCc]                     = useState(Array.isArray(p.cc) ? p.cc.join(", ") : (p.cc || ""));
-  const [bcc, setBcc]                   = useState(Array.isArray(p.bcc) ? p.bcc.join(", ") : (p.bcc || ""));
-  const [body, setBody]                 = useState(p.formatted_body || p.body || "");
-  const [attachments, setAttachments]   = useState(
+  const [subject, setSubject] = useState(p.subject || "");
+  const [cc, setCc] = useState(Array.isArray(p.cc) ? p.cc.join(", ") : (p.cc || ""));
+  const [bcc, setBcc] = useState(Array.isArray(p.bcc) ? p.bcc.join(", ") : (p.bcc || ""));
+  const [body, setBody] = useState(p.formatted_body || p.body || "");
+  const [attachments, setAttachments] = useState(
     Array.isArray(p.attachments) ? p.attachments.join(", ") : (p.attachments || "")
   );
   const [isSaving, setIsSaving] = useState(false);
@@ -1613,7 +1904,7 @@ function CommandPalette({ onClose, onCommand, onDraftModal, onOpenSettings }) {
   function handleKey(e) {
     if (e.key === "Escape") { onClose(); return; }
     if (e.key === "ArrowDown") { setSelected(s => Math.min(s + 1, filtered.length - 1)); return; }
-    if (e.key === "ArrowUp")   { setSelected(s => Math.max(s - 1, 0)); return; }
+    if (e.key === "ArrowUp") { setSelected(s => Math.max(s - 1, 0)); return; }
     if (e.key === "Enter") {
       if (query.trim()) {
         onCommand(query.trim());
@@ -1675,45 +1966,54 @@ function CommandPalette({ onClose, onCommand, onDraftModal, onOpenSettings }) {
 
 // ─── Main App Component ───────────────────────────────────────────────────────
 function App() {
-  const [message, setMessage]               = useState("");
-  const [turns, setTurns]                   = useState([]);
-  const [task, setTask]                     = useState(null);
-  const [assistant, setAssistant]           = useState("Hey — I'm Cortex. What shall we do?");
-  const [loading, setLoading]               = useState(false);
-  const [listening, setListening]           = useState(false);
-  const [paletteOpen, setPaletteOpen]       = useState(false);
-  const [settingsOpen, setSettingsOpen]     = useState(false);
-  const [editModalOpen, setEditModalOpen]   = useState(false);
-  const [audioEnabled, setAudioEnabled]     = useState(false);
-  const [detectedLang, setDetectedLang]     = useState("en");
-  const [voiceState, setVoiceState]         = useState("disabled");
+  const [message, setMessage] = useState("");
+  const [turns, setTurns] = useState([]);
+  const [task, setTask] = useState(null);
+  const [assistant, setAssistant] = useState("Hey — I'm Cortex. What shall we do?");
+  const [loading, setLoading] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [detectedLang, setDetectedLang] = useState("en");
+  const [voiceState, setVoiceState] = useState("disabled");
   const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
-  const [speakingRate, setSpeakingRate]     = useState(1.0);
-  const [chimesEnabled, setChimesEnabled]   = useState(true);
-  const [preferredLang, setPreferredLang]   = useState("auto");
-  const [theme, setTheme]                   = useState("light");
-  const [reducedMotion, setReducedMotion]   = useState(false);
-  const [isFloating, setIsFloating]         = useState(false);
-  const [localAiStatus, setLocalAiStatus]   = useState("Connecting to Ollama…");
-  const [localAiReady, setLocalAiReady]     = useState(false);
-  const [localAiError, setLocalAiError]     = useState(null);
+  const [speakingRate, setSpeakingRate] = useState(1.0);
+  const [chimesEnabled, setChimesEnabled] = useState(true);
+  const [preferredLang, setPreferredLang] = useState("auto");
+  const [theme, setTheme] = useState("light");
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const [isFloating, setIsFloating] = useState(false);
+  const [isCompact, setIsCompact] = useState(false);
+  const [localAiStatus, setLocalAiStatus] = useState("Connecting to Ollama…");
+  const [localAiReady, setLocalAiReady] = useState(false);
+  const [localAiError, setLocalAiError] = useState(null);
+  const [micBlocked, setMicBlocked] = useState(false);
 
-  const turnsEndRef           = useRef(null);
-  const wakeRecognizerRef     = useRef(null);
-  const wakeWordActiveRef     = useRef(true);
-  const voiceStateRef         = useRef("disabled");
-  const audioActiveRef        = useRef(false);
-  const isSpeakingRef         = useRef(false);
-  const isListeningRef        = useRef(false);
-  const audioCtxRef           = useRef(null);
-  const mediaStreamRef        = useRef(null);
-  const processorRef          = useRef(null);
-  const userAudioChunksRef    = useRef([]);
-  const isRecordingUserRef    = useRef(false);
-  const lastVoiceTimeRef      = useRef(0);
-  const sendMessageRef        = useRef(null);
+  const turnsEndRef = useRef(null);
+  const wakeRecognizerRef = useRef(null);
+  const wakeWordActiveRef = useRef(true);
+  const voiceStateRef = useRef("disabled");
+  const audioActiveRef = useRef(false);
+  const isSpeakingRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const audioCtxRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const processorRef = useRef(null);
+  const userAudioChunksRef = useRef([]);
+  const ringBufferRef = useRef([]);
+  const isSpottingWakeRef = useRef(false);
+  const isRecordingUserRef = useRef(false);
+  const lastVoiceTimeRef = useRef(0);
+  const sendMessageRef = useRef(null);
   const startWakeWordSpotterRef = useRef(null);
-  const startAudioPipelineRef   = useRef(null);
+  const startAudioPipelineRef = useRef(null);
+  const activeTurnIdRef = useRef(0);
+  const activeAbortControllerRef = useRef(null);
+  const sentenceQueueRef = useRef([]);
+  const bargeInFramesRef = useRef(0);
+  const interruptSpeechRef = useRef(null);
 
   // Sync refs & DOM themes
   useEffect(() => {
@@ -1785,33 +2085,61 @@ function App() {
     }
   }, [task]);
 
-  // IPC: sync window mode (floating assistant vs full workspace)
+  // IPC: sync window mode (floating assistant vs full workspace) and compact pill
   useEffect(() => {
     if (cortexBridge) {
-      const unsub = cortexBridge.onWindowModeChanged((mode) => setIsFloating(mode === "floating"));
+      const unsubMode = cortexBridge.onWindowModeChanged((mode) => setIsFloating(mode === "floating"));
+      const unsubCompact = cortexBridge.onFloatingCompactChanged ? cortexBridge.onFloatingCompactChanged((compact) => setIsCompact(Boolean(compact))) : null;
       cortexBridge.getWindowMode().then(mode => {
         if (mode === "floating") setIsFloating(true);
-      }).catch(() => {});
-      return () => { if (unsub) unsub(); };
+      }).catch(() => { });
+      if (cortexBridge.getFloatingCompact) {
+        cortexBridge.getFloatingCompact().then(comp => {
+          if (comp) setIsCompact(true);
+        }).catch(() => { });
+      }
+      return () => {
+        if (unsubMode) unsubMode();
+        if (unsubCompact) unsubCompact();
+      };
     }
     if (!ipc) return;
     const onModeChanged = (_, mode) => setIsFloating(mode === "floating");
+    const onCompactChanged = (_, comp) => setIsCompact(Boolean(comp));
     ipc.on("window-mode-changed", onModeChanged);
+    ipc.on("floating-compact-changed", onCompactChanged);
     ipc.invoke("get-window-mode").then(mode => {
       if (mode === "floating") setIsFloating(true);
-    }).catch(() => {});
+    }).catch(() => { });
     return () => {
       ipc.removeListener("window-mode-changed", onModeChanged);
+      ipc.removeListener("floating-compact-changed", onCompactChanged);
     };
   }, []);
 
   function toggleFloatingMode() {
     const next = !isFloating;
     setIsFloating(next);
+    if (!next) {
+      setIsCompact(false);
+      if (cortexBridge?.setFloatingCompact) cortexBridge.setFloatingCompact(false);
+      else if (ipc) ipc.send("set-floating-compact", false);
+    }
     if (cortexBridge) {
       cortexBridge.setWindowMode(next ? "floating" : "standard");
     } else if (ipc) {
       ipc.send("set-window-mode", next ? "floating" : "standard");
+    }
+  }
+
+  function toggleCompactMode() {
+    if (!isFloating) return;
+    const next = !isCompact;
+    setIsCompact(next);
+    if (cortexBridge?.setFloatingCompact) {
+      cortexBridge.setFloatingCompact(next);
+    } else if (ipc) {
+      ipc.send("set-floating-compact", next);
     }
   }
 
@@ -1825,7 +2153,7 @@ function App() {
         e.preventDefault();
         setSettingsOpen(s => !s);
       } else if (e.key === "Escape") {
-        if (voiceState === "speaking" || isSpeakingRef.current) {
+        if (voiceState === "speaking" || isSpeakingRef.current || voiceState === "thinking" || voiceState === "transcribing") {
           interruptSpeech();
         } else if (paletteOpen) {
           setPaletteOpen(false);
@@ -1897,7 +2225,7 @@ function App() {
           osc.start(now + idx * 0.1); osc.stop(now + idx * 0.1 + 0.18);
         });
       }
-    } catch {}
+    } catch { }
   }
 
   // ─── Audio Helpers ──────────────────────────────────────────────────────────
@@ -1937,24 +2265,41 @@ function App() {
 
   // ─── Speak Response with Natural Voice & Interruption Support ───────────────
   const interruptSpeech = useCallback(() => {
+    activeTurnIdRef.current += 1;
+    if (activeAbortControllerRef.current) {
+      try { activeAbortControllerRef.current.abort(); } catch { }
+      activeAbortControllerRef.current = null;
+    }
     if (window._cortexNativeAudio) {
-      try { window._cortexNativeAudio.pause(); } catch {}
+      try { window._cortexNativeAudio.pause(); } catch { }
       window._cortexNativeAudio = null;
     }
     if ("speechSynthesis" in window) {
-      try { window.speechSynthesis.cancel(); } catch {}
+      try { window.speechSynthesis.cancel(); } catch { }
     }
     if (window._speechSafetyTimeout) clearTimeout(window._speechSafetyTimeout);
+    sentenceQueueRef.current = [];
+    window._cortexSentenceQueue = [];
     isSpeakingRef.current = false;
+    bargeInFramesRef.current = 0;
+
+    // Propagate cancellation to backend to cancel active Ollama generation
+    try {
+      fetch(`${API}/chat/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ turn_id: `turn_${activeTurnIdRef.current}` }),
+      }).catch(() => { });
+    } catch { }
 
     if (audioActiveRef.current) {
       setVoiceState("standby");
-      setAssistant("Listening for 'Hey Cortex' or tap to speak…");
-      if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
+      setAssistant("Listening or tap to speak…");
     } else {
       setVoiceState("disabled");
     }
   }, []);
+  interruptSpeechRef.current = interruptSpeech;
 
   function fallbackWebSpeech(speech, langCode, onDone) {
     if (!("speechSynthesis" in window)) { if (onDone) onDone(); return; }
@@ -1982,7 +2327,7 @@ function App() {
 
       if (chosen) {
         utterance.voice = chosen;
-        utterance.lang  = chosen.lang;
+        utterance.lang = chosen.lang;
       }
 
       let finished = false;
@@ -1993,8 +2338,7 @@ function App() {
         if (window._speechSafetyTimeout) clearTimeout(window._speechSafetyTimeout);
         if (audioActiveRef.current) {
           setVoiceState("standby");
-          setAssistant("Listening for 'Hey Cortex' or tap to speak…");
-          if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
+          setAssistant("Listening or tap to speak…");
         } else {
           setVoiceState("disabled");
         }
@@ -2011,31 +2355,33 @@ function App() {
       isSpeakingRef.current = false;
       if (audioActiveRef.current) {
         setVoiceState("standby");
-        if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
       }
       if (onDone) onDone();
     }
   }
 
-  function speakText(text, langCode = "en", onDone) {
+  function speakText(text, langCode = "en", onDone, targetTurnId = null) {
+    if (targetTurnId !== null && targetTurnId !== activeTurnIdRef.current) {
+      if (onDone) onDone();
+      return;
+    }
     try {
       if (window._cortexNativeAudio) {
-        try { window._cortexNativeAudio.pause(); } catch {}
+        try { window._cortexNativeAudio.pause(); } catch { }
         window._cortexNativeAudio = null;
       }
       if ("speechSynthesis" in window) {
-        try { window.speechSynthesis.cancel(); } catch {}
+        try { window.speechSynthesis.cancel(); } catch { }
       }
       isSpeakingRef.current = true;
       setVoiceState("speaking");
-      stopWakeWordSpotter();
 
       let decoded = text || "";
       if (decoded.includes("&")) {
         try {
           const doc = new DOMParser().parseFromString(decoded, "text/html");
           decoded = doc.body.textContent || decoded;
-        } catch {}
+        } catch { }
       }
 
       let speech = decoded
@@ -2058,155 +2404,81 @@ function App() {
         isSpeakingRef.current = false;
         if (audioActiveRef.current) {
           setVoiceState("standby");
-          if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
         }
         if (onDone) onDone();
         return;
       }
 
-      // Pristine native audio for multilingual voices (Kannada, Hindi, Tamil, Telugu) or if WebSpeech not optimal
-      if (langCode !== "en" || !("speechSynthesis" in window)) {
-        try {
-          const ttsUrl = `${API}/tts?text=${encodeURIComponent(speech.slice(0, 500))}&lang=${encodeURIComponent(langCode)}`;
-          const audio = new Audio(ttsUrl);
-          window._cortexNativeAudio = audio;
+      // Route to local backend /tts (100% on-device macOS speech synthesizer)
+      try {
+        const ttsUrl = `${API}/tts?text=${encodeURIComponent(speech.slice(0, 500))}&lang=${encodeURIComponent(langCode)}`;
+        const audio = new Audio(ttsUrl);
+        window._cortexNativeAudio = audio;
 
-          let nativeFinished = false;
-          const handleNativeDone = () => {
-            if (nativeFinished) return;
-            nativeFinished = true;
-            isSpeakingRef.current = false;
-            window._cortexNativeAudio = null;
-            if (window._speechSafetyTimeout) clearTimeout(window._speechSafetyTimeout);
-            if (audioActiveRef.current) {
-              setVoiceState("standby");
-              setAssistant("Listening for 'Hey Cortex' or tap to speak…");
-              if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
-            } else {
-              setVoiceState("disabled");
-            }
-            if (onDone) onDone();
-          };
-
-          audio.onended = handleNativeDone;
-          audio.onerror = () => fallbackWebSpeech(speech, langCode, onDone);
-          const playPromise = audio.play();
-          if (playPromise !== undefined) {
-            playPromise.catch(() => fallbackWebSpeech(speech, langCode, onDone));
+        let nativeFinished = false;
+        const handleNativeDone = () => {
+          if (nativeFinished) return;
+          nativeFinished = true;
+          isSpeakingRef.current = false;
+          window._cortexNativeAudio = null;
+          if (window._speechSafetyTimeout) clearTimeout(window._speechSafetyTimeout);
+          if (audioActiveRef.current) {
+            setVoiceState("standby");
+            setAssistant("Listening or tap to speak…");
+          } else {
+            setVoiceState("disabled");
           }
-          const maxDur = Math.max(4000, speech.length * 150);
-          window._speechSafetyTimeout = setTimeout(handleNativeDone, maxDur);
-          return;
-        } catch {
-          fallbackWebSpeech(speech, langCode, onDone);
-          return;
-        }
-      }
+          if (onDone) onDone();
+        };
 
-      fallbackWebSpeech(speech, langCode, onDone);
+        audio.onended = handleNativeDone;
+        audio.onerror = () => fallbackWebSpeech(speech, langCode, onDone);
+        const playPromise = audio.play();
+        if (playPromise !== undefined) {
+          playPromise.catch(() => fallbackWebSpeech(speech, langCode, onDone));
+        }
+        const maxDur = Math.max(4000, speech.length * 150);
+        window._speechSafetyTimeout = setTimeout(handleNativeDone, maxDur);
+        return;
+      } catch {
+        fallbackWebSpeech(speech, langCode, onDone);
+        return;
+      }
     } catch {
       isSpeakingRef.current = false;
       if (audioActiveRef.current) {
         setVoiceState("standby");
-        if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
       }
       if (onDone) onDone();
     }
   }
 
-  // ─── Wake Word Spotter ("Hey Cortex") ───────────────────────────────────────
+  // ─── Local Voice Spotter (Zero external cloud speech recognition) ───────────
   const stopWakeWordSpotter = useCallback(() => {
-    if (wakeRecognizerRef.current) {
-      try {
-        wakeRecognizerRef.current.onend = null;
-        wakeRecognizerRef.current.abort();
-      } catch {}
-      wakeRecognizerRef.current = null;
-    }
+    isSpottingWakeRef.current = false;
   }, []);
 
   const startWakeWordSpotter = useCallback(() => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) return;
-    if (wakeRecognizerRef.current) {
-      try {
-        wakeRecognizerRef.current.onend = null;
-        wakeRecognizerRef.current.abort();
-      } catch {}
-      wakeRecognizerRef.current = null;
-    }
-
-    try {
-      const recognizer = new SpeechRecognition();
-      recognizer.continuous = true;
-      recognizer.interimResults = true;
-      recognizer.maxAlternatives = 1;
-      recognizer.lang = "en-US";
-
-      recognizer.onresult = (event) => {
-        if (!audioActiveRef.current || isSpeakingRef.current || isRecordingUserRef.current) return;
-
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const res = event.results[i];
-          const transcriptText = res[0]?.transcript?.trim().toLowerCase() || "";
-
-          const match = transcriptText.match(/\b(?:hey\s+|ok\s+|okay\s+|hi\s+|hello\s+)?cortex\b/i);
-          if (match) {
-            playChime("wake");
-            setVoiceState("wake_detected");
-            setAssistant("Hey! I'm listening…");
-
-            try {
-              recognizer.onend = null;
-              recognizer.abort();
-            } catch {}
-
-            const afterWake = transcriptText.slice(match.index + match[0].length).trim();
-            if (afterWake.length > 2) {
-              setVoiceState("thinking");
-              if (sendMessageRef.current) {
-                sendMessageRef.current("voice", afterWake);
-              }
-              return;
-            }
-
-            setTimeout(() => {
-              if (audioActiveRef.current && !isSpeakingRef.current) {
-                setVoiceState("capturing");
-                if (startAudioPipelineRef.current) {
-                  startAudioPipelineRef.current();
-                }
-              }
-            }, 300);
-            return;
-          }
-        }
-      };
-
-      recognizer.onerror = (e) => {
-        if (e.error !== "aborted" && e.error !== "no-speech") {
-          console.warn("[cortex] Wake recognizer:", e.error);
-        }
-      };
-
-      recognizer.onend = () => {
-        if (audioActiveRef.current && !isSpeakingRef.current && !isRecordingUserRef.current && wakeWordActiveRef.current) {
-          try { recognizer.start(); } catch {}
-        }
-      };
-
-      recognizer.start();
-      wakeRecognizerRef.current = recognizer;
-    } catch (err) {
-      console.warn("[cortex] Wake setup error:", err);
-    }
+    isSpottingWakeRef.current = true;
   }, []);
   startWakeWordSpotterRef.current = startWakeWordSpotter;
 
-  // ─── Send Message (Voice or Text Parity) ─────────────────────────────────────
+  // ─── Send Message (Voice or Text Parity with Sentence-Level Streaming TTS) ──
   const sendMessage = useCallback(async (source = "text", override = "") => {
     const text = (override || message).trim();
     if (!text) return;
+
+    // Increment turn token to invalidate any previous in-flight requests or sentence playback
+    activeTurnIdRef.current += 1;
+    const currentTurnNumber = activeTurnIdRef.current;
+
+    // Cancel prior network request and reset sentence queue
+    if (activeAbortControllerRef.current) {
+      try { activeAbortControllerRef.current.abort(); } catch { }
+    }
+    const abortController = new AbortController();
+    activeAbortControllerRef.current = abortController;
+    sentenceQueueRef.current = [];
 
     setVoiceState("thinking");
     setLoading(true);
@@ -2233,7 +2505,13 @@ function App() {
       const streamRes = await fetch(`${API}/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, source, preferred_language: preferredLang }),
+        body: JSON.stringify({
+          message: text,
+          source,
+          preferred_language: preferredLang,
+          turn_id: `turn_${currentTurnNumber}`,
+        }),
+        signal: abortController.signal,
       });
 
       if (streamRes.ok && streamRes.body) {
@@ -2242,14 +2520,46 @@ function App() {
         let accumulated = "";
         let buffer = "";
 
+        // Sentence-level incremental TTS accumulator
+        let sentenceBuffer = "";
+        let isProcessingSentenceQueue = false;
+
+        const processSentenceQueue = async () => {
+          if (isProcessingSentenceQueue) return;
+          isProcessingSentenceQueue = true;
+          while (sentenceQueueRef.current.length > 0) {
+            if (currentTurnNumber !== activeTurnIdRef.current) break;
+            const nextSentence = sentenceQueueRef.current.shift();
+            if (nextSentence) {
+              await new Promise((resolve) => {
+                if (currentTurnNumber !== activeTurnIdRef.current) {
+                  resolve();
+                  return;
+                }
+                speakText(nextSentence, lang, resolve, currentTurnNumber);
+              });
+            }
+          }
+          isProcessingSentenceQueue = false;
+        };
+
         while (true) {
+          if (currentTurnNumber !== activeTurnIdRef.current) {
+            try { await reader.cancel(); } catch { }
+            break;
+          }
           const { done, value } = await reader.read();
           if (done) break;
+          if (currentTurnNumber !== activeTurnIdRef.current) {
+            try { await reader.cancel(); } catch { }
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() || "";
 
           for (const line of lines) {
+            if (currentTurnNumber !== activeTurnIdRef.current) break;
             const trimmed = line.trim();
             if (trimmed.startsWith("data: ")) {
               try {
@@ -2258,13 +2568,35 @@ function App() {
                   accumulated += event.token;
                   setAssistant(accumulated);
                   setTurns(prev => prev.map(t => t.id === turnId ? { ...t, response: accumulated } : t));
+
+                  // Incremental sentence chunking for voice responses
+                  if (source === "voice" || audioActiveRef.current) {
+                    sentenceBuffer += event.token;
+                    // Match sentence terminators (.?! or newline) followed by space
+                    const sentenceMatch = sentenceBuffer.match(/^(.*?[\.\?\!\n]+)\s+(.*)$/s);
+                    if (sentenceMatch) {
+                      const completedSentence = sentenceMatch[1].trim();
+                      sentenceBuffer = sentenceMatch[2] || "";
+                      if (completedSentence.length > 4) {
+                        sentenceQueueRef.current.push(completedSentence);
+                        processSentenceQueue();
+                      }
+                    }
+                  }
                 }
                 if (event.done) {
                   finalMessage = event.message || accumulated;
                   finalTask = event.task || null;
                   lang = event.task?.language || "en";
+
+                  // Flush remaining sentence buffer
+                  if ((source === "voice" || audioActiveRef.current) && sentenceBuffer.trim()) {
+                    sentenceQueueRef.current.push(sentenceBuffer.trim());
+                    sentenceBuffer = "";
+                    processSentenceQueue();
+                  }
                 }
-              } catch (_) {}
+              } catch (_) { }
             }
           }
         }
@@ -2275,11 +2607,17 @@ function App() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: text, source, preferred_language: preferredLang }),
+          signal: abortController.signal,
         });
         const data = await fallbackRes.json();
         finalMessage = data.message;
         finalTask = data.task || null;
         lang = data.task?.language || "en";
+      }
+
+      // Check if this turn was superseded while processing
+      if (currentTurnNumber !== activeTurnIdRef.current) {
+        return;
       }
 
       setDetectedLang(lang);
@@ -2300,44 +2638,65 @@ function App() {
         playChime("success");
       }
 
-      setVoiceState("speaking");
-      speakText(finalMessage, lang, () => {
-        if (finalTask?.requiresApproval && (finalTask?.status === "waiting_approval" || finalTask?.status === "awaiting_approval")) {
-          setVoiceState("confirming");
-        } else if (audioActiveRef.current) {
-          setVoiceState("standby");
-          setAssistant("Listening for 'Hey Cortex' or tap to speak…");
-          if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
-        } else {
-          setVoiceState("disabled");
-        }
-      });
-    } catch {
+      // If text turn or single-shot, ensure full text is spoken if sentence queue did not process
+      if (source !== "voice" && !audioActiveRef.current) {
+        setVoiceState("speaking");
+        speakText(finalMessage, lang, () => {
+          if (finalTask?.requiresApproval && (finalTask?.status === "waiting_approval" || finalTask?.status === "awaiting_approval")) {
+            setVoiceState("confirming");
+          } else {
+            setVoiceState("disabled");
+          }
+        }, currentTurnNumber);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || currentTurnNumber !== activeTurnIdRef.current) {
+        // Intentional turn cancellation or barge-in: clean return without error toast
+        return;
+      }
       const errMsg = "Could not connect to Cortex. Please ensure the backend server is running.";
       setAssistant(`⚠ ${errMsg}`);
       setTurns(prev => prev.map(t => t.id === turnId ? { ...t, response: errMsg } : t));
-      speakText(errMsg, "en");
+      speakText(errMsg, "en", undefined, currentTurnNumber);
     } finally {
-      setLoading(false);
+      if (currentTurnNumber === activeTurnIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [message]);
+  }, [message, audioEnabled]);
   sendMessageRef.current = sendMessage;
 
-  // ─── Audio Recording & VAD ──────────────────────────────────────────────────
+  // ─── Audio Recording & VAD (AudioWorklet + Silero VAD Alignment) ────────────
+  const workletNodeRef = useRef(null);
+
   const stopAudioPipeline = useCallback(() => {
     isListeningRef.current = false;
     isRecordingUserRef.current = false;
     setListening(false);
-    if (processorRef.current) { try { processorRef.current.disconnect(); } catch {} processorRef.current = null; }
-    if (audioCtxRef.current)  { try { audioCtxRef.current.close(); } catch {} audioCtxRef.current = null; }
-    if (mediaStreamRef.current) { try { mediaStreamRef.current.getTracks().forEach(t => t.stop()); } catch {} mediaStreamRef.current = null; }
+    if (workletNodeRef.current) {
+      try { workletNodeRef.current.disconnect(); } catch { }
+      workletNodeRef.current = null;
+    }
+    if (processorRef.current) { try { processorRef.current.disconnect(); } catch { } processorRef.current = null; }
+    if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch { } audioCtxRef.current = null; }
+    if (mediaStreamRef.current) { try { mediaStreamRef.current.getTracks().forEach(t => t.stop()); } catch { } mediaStreamRef.current = null; }
   }, []);
 
   const sendAudioChunk = useCallback(async (chunks, sampleRate) => {
     if (!chunks || chunks.length === 0) return;
     let totalLen = 0;
     for (const c of chunks) totalLen += c.length;
-    if (totalLen < 6000) return;
+    if (totalLen < 6000) {
+      if (voiceStateRef.current === "capturing") {
+        setAssistant("Didn't catch that — please speak a bit longer.");
+        if (audioActiveRef.current) {
+          setVoiceState("standby");
+        } else {
+          setVoiceState("disabled");
+        }
+      }
+      return;
+    }
 
     const merged = new Float32Array(totalLen);
     let offset = 0;
@@ -2345,64 +2704,73 @@ function App() {
 
     const wavBlob = encodeWAV(downsampleBuffer(merged, sampleRate, 16000), 16000);
 
+    // If we were in standby listening for wake phrase, route through /wake_word_detect first
+    if (wakeWordActiveRef.current && voiceStateRef.current === "standby") {
+      try {
+        const spotRes = await fetch(`${API}/wake_word_detect`, {
+          method: "POST",
+          headers: { "Content-Type": "audio/wav" },
+          body: wavBlob,
+        });
+        if (spotRes.ok) {
+          const spotData = await spotRes.json();
+          if (spotData.detected) {
+            console.log("[cortex] Wake phrase detected locally via Metal Whisper! Confidence:", spotData.confidence);
+            playChime("wake");
+            setVoiceState("wake_detected");
+
+            if (spotData.has_command && spotData.cleaned_command && sendMessageRef.current) {
+              // Seamless single-breath execution: "Hey Cortex, what time is it?"
+              setVoiceState("thinking");
+              sendMessageRef.current("voice", spotData.cleaned_command);
+              return;
+            } else {
+              // Wake phrase only: "Hey Cortex" -> transition to capturing
+              setTimeout(() => {
+                if (audioActiveRef.current) {
+                  setVoiceState("capturing");
+                  setAssistant("Listening — speak your request…");
+                }
+              }, 400);
+              return;
+            }
+          }
+        }
+      } catch (spotErr) {
+        console.warn("[cortex] Wake spotter check error:", spotErr);
+      }
+    }
+
     setVoiceState("transcribing");
     setLoading(true);
-    setAssistant("Transcribing audio…");
+    setAssistant("Transcribing audio (whisper.cpp-metal)…");
 
-    const turnId = Date.now();
     try {
+      // Step 1: Local on-device STT with Metal-accelerated whisper.cpp
       const res = await fetch(`${API}/audio_chat`, {
         method: "POST",
         headers: { "Content-Type": "audio/wav" },
         body: wavBlob,
       });
       const data = await res.json();
-      const lang = data.task?.language || "en";
-      setDetectedLang(lang);
-      setAssistant(data.message);
-      setTask(data.task || null);
+      const transcript = (data.transcript || "").trim();
 
-      if (data.transcript) {
-        setTurns(prev => [...prev, {
-          id: turnId,
-          source: "voice",
-          query: data.transcript,
-          response: data.message,
-          task: data.task || null,
-          language: lang,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        }]);
+      if (transcript && sendMessageRef.current) {
+        // Step 2: Route confirmed final transcript directly into streaming chat engine
+        sendMessageRef.current("voice", transcript);
+      } else {
+        setAssistant("I didn't catch that — could you say it again?");
+        setVoiceState("standby");
+        setLoading(false);
       }
-
-      if (data.task?.requiresApproval && (data.task?.status === "waiting_approval" || data.task?.status === "awaiting_approval")) {
-        setVoiceState("confirming");
-        playChime("alert");
-      } else if (data.task?.status === "completed") {
-        playChime("success");
-      }
-
-      setVoiceState("speaking");
-      speakText(data.message, lang, () => {
-        if (data.task?.requiresApproval && (data.task?.status === "waiting_approval" || data.task?.status === "awaiting_approval")) {
-          setVoiceState("confirming");
-        } else if (audioActiveRef.current) {
-          setVoiceState("standby");
-          setAssistant("Listening for 'Hey Cortex' or tap to speak…");
-          if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
-        } else {
-          setVoiceState("disabled");
-        }
-      });
     } catch {
       setAssistant("Could not connect to Cortex brain.");
       if (audioActiveRef.current) {
         setVoiceState("standby");
-        if (wakeWordActiveRef.current) startWakeWordSpotterRef.current?.();
       }
-    } finally {
       setLoading(false);
     }
-  }, []);
+  }, [playChime]);
 
   const startAudioPipeline = useCallback(async () => {
     if (!audioActiveRef.current) return;
@@ -2412,48 +2780,133 @@ function App() {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
+      setMicBlocked(false);
       mediaStreamRef.current = stream;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
 
-      processor.onaudioprocess = (e) => {
-        if (!audioActiveRef.current || isSpeakingRef.current) return;
-        const inputData = e.inputBuffer.getChannelData(0);
+      const handleAudioSamples = (inputData) => {
+        if (!audioActiveRef.current) return;
+        const currentSample = new Float32Array(inputData);
+
+        // ── 1-Second Sliding Ring Buffer for Pre-Roll Preservation ──────────
+        // Keep up to ctx.sampleRate samples (~1.0s)
+        ringBufferRef.current.push(currentSample);
+        let ringLen = 0;
+        for (let i = ringBufferRef.current.length - 1; i >= 0; i--) {
+          ringLen += ringBufferRef.current[i].length;
+          if (ringLen > ctx.sampleRate) {
+            ringBufferRef.current = ringBufferRef.current.slice(i);
+            break;
+          }
+        }
+
         let sum = 0;
         for (let i = 0; i < inputData.length; i++) sum += inputData[i] * inputData[i];
         const rms = Math.sqrt(sum / inputData.length);
 
-        if (rms > 0.016) {
-          if (!isRecordingUserRef.current) {
-            isRecordingUserRef.current = true;
-            userAudioChunksRef.current = [];
-            setListening(true);
-            setVoiceState("capturing");
-            setAssistant("Listening…");
+        // Adaptive Acoustic Gating for Full-Duplex & Anti-Self-Interruption
+        // When Cortex speaks, speaker audio leaks into mic at ~0.015-0.028 RMS.
+        // During playback, raise threshold to 0.038 and require sustained energy across 2 frames (~60-120ms).
+        const isSpeaking = isSpeakingRef.current || voiceStateRef.current === "speaking";
+        const threshold = isSpeaking ? 0.038 : 0.014;
+
+        if (rms > threshold) {
+          if (isSpeaking) {
+            bargeInFramesRef.current += 1;
+            if (bargeInFramesRef.current >= 2) {
+              console.log("[cortex voice] User barge-in detected! Stopping audio playback & cancelling turn.");
+              if (interruptSpeechRef.current) {
+                interruptSpeechRef.current();
+              }
+              isRecordingUserRef.current = true;
+              userAudioChunksRef.current = [];
+              setListening(true);
+              setVoiceState("capturing");
+              setAssistant("Listening to your interruption…");
+              userAudioChunksRef.current.push(currentSample);
+              lastVoiceTimeRef.current = Date.now();
+              return;
+            }
+          } else {
+            bargeInFramesRef.current = 0;
+            if (!isRecordingUserRef.current) {
+              isRecordingUserRef.current = true;
+              // Include the 1-second pre-roll ring buffer so speech onset is never clipped
+              userAudioChunksRef.current = [...ringBufferRef.current];
+              setListening(true);
+              setVoiceState("capturing");
+              setAssistant("Listening…");
+            } else {
+              userAudioChunksRef.current.push(currentSample);
+            }
+            lastVoiceTimeRef.current = Date.now();
           }
-          userAudioChunksRef.current.push(new Float32Array(inputData));
-          lastVoiceTimeRef.current = Date.now();
-        } else if (isRecordingUserRef.current) {
-          userAudioChunksRef.current.push(new Float32Array(inputData));
-          if (Date.now() - lastVoiceTimeRef.current > 750) {
-            isRecordingUserRef.current = false;
-            setListening(false);
-            const recorded = [...userAudioChunksRef.current];
-            userAudioChunksRef.current = [];
-            sendAudioChunk(recorded, ctx.sampleRate);
+        } else {
+          bargeInFramesRef.current = 0;
+          if (isRecordingUserRef.current) {
+            userAudioChunksRef.current.push(currentSample);
+            // Configurable endpoint detection timeout (380ms trailing silence for natural responsiveness)
+            if (Date.now() - lastVoiceTimeRef.current > 380) {
+              isRecordingUserRef.current = false;
+              setListening(false);
+              const recorded = [...userAudioChunksRef.current];
+              userAudioChunksRef.current = [];
+              sendAudioChunk(recorded, ctx.sampleRate);
+            }
           }
         }
       };
 
-      source.connect(processor);
-      const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
-      processor.connect(silentGain);
-      silentGain.connect(ctx.destination);
+      // Modern AudioWorkletNode implementation
+      const WORKLET_PROCESSOR_CODE = `
+        class CortexAudioProcessor extends AudioWorkletProcessor {
+          process(inputs, outputs, parameters) {
+            const input = inputs[0];
+            if (input && input.length > 0) {
+              this.port.postMessage(input[0]);
+            }
+            return true;
+          }
+        }
+        registerProcessor('cortex-audio-processor', CortexAudioProcessor);
+      `;
+
+      let workletRegistered = false;
+      try {
+        const blob = new Blob([WORKLET_PROCESSOR_CODE], { type: "application/javascript" });
+        const workletUrl = URL.createObjectURL(blob);
+        await ctx.audioWorklet.addModule(workletUrl);
+        URL.revokeObjectURL(workletUrl);
+
+        const workletNode = new AudioWorkletNode(ctx, "cortex-audio-processor");
+        workletNodeRef.current = workletNode;
+        workletNode.port.onmessage = (e) => handleAudioSamples(e.data);
+
+        source.connect(workletNode);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        workletNode.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        workletRegistered = true;
+      } catch (workletErr) {
+        console.warn("[cortex] AudioWorklet fallback to ScriptProcessor:", workletErr);
+      }
+
+      // Resilient fallback to ScriptProcessorNode if AudioWorklet unavailable
+      if (!workletRegistered) {
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
+        processorRef.current = processor;
+        processor.onaudioprocess = (e) => handleAudioSamples(e.inputBuffer.getChannelData(0));
+        source.connect(processor);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+      }
+
       isListeningRef.current = true;
       setVoiceState("capturing");
       setAssistant("Listening — speak your request…");
@@ -2462,7 +2915,8 @@ function App() {
       audioActiveRef.current = false;
       setAudioEnabled(false);
       setVoiceState("disabled");
-      setAssistant("Microphone access blocked. Please enable microphone permissions in System Settings.");
+      setMicBlocked(true);
+      setAssistant("Microphone access blocked. Click mic to retry, or grant permissions in System Settings.");
     }
   }, [stopAudioPipeline, stopWakeWordSpotter, sendAudioChunk]);
   startAudioPipelineRef.current = startAudioPipeline;
@@ -2483,25 +2937,19 @@ function App() {
       audioActiveRef.current = true;
       setAudioEnabled(true);
       setVoiceState("standby");
-      setAssistant("Hands-free activated. Say 'Hey Cortex' or tap the mic to speak!");
-      speakText("I'm ready. Say Hey Cortex anytime.", "en", () => {
-        setVoiceState("standby");
-        if (wakeWordActiveRef.current) {
-          startWakeWordSpotter();
-        } else {
-          startAudioPipeline();
-        }
-      });
+      setAssistant("Hands-free activated. Speak anytime or tap mic!");
+      startAudioPipeline();
+      speakText("I'm ready. You can speak anytime.", "en");
     }
   }
 
   // ─── Voice Mic Handler (Push-to-Talk / Interrupt) ───────────────────────────
   function handleMicClick() {
-    if (!audioEnabled) {
+    if (!audioEnabled || micBlocked) {
       toggleAudio();
       return;
     }
-    if (voiceState === "speaking" || isSpeakingRef.current) {
+    if (voiceState === "speaking" || isSpeakingRef.current || voiceState === "thinking" || voiceState === "transcribing") {
       interruptSpeech();
       return;
     }
@@ -2616,14 +3064,111 @@ function App() {
     setAssistant("Hey — I'm Cortex. What shall we do?");
     try {
       await fetch(`${API}/session/clear`, { method: "POST" });
-    } catch {}
+    } catch { }
   }
 
   const currentLang = task?.language || detectedLang || "en";
 
+  const isTaskWaitingApproval = Boolean(
+    task?.requiresApproval && (task.status === "waiting_approval" || task.status === "awaiting_approval")
+  );
+
+  const getTaskStatusLabel = () => {
+    if (!task) return null;
+    const cmd = task.command ? String(task.command).replace(/_/g, " ") : "";
+    if (isTaskWaitingApproval) {
+      if (cmd.includes("mail")) return "Approval: Send Email";
+      if (cmd.includes("whatsapp") || cmd.includes("message")) return "Approval: Send Message";
+      return cmd ? `Approval: ${cmd}` : "Approval Required";
+    }
+    const status = task.status ? String(task.status).toLowerCase() : "";
+    if (status === "executing" || status === "running") {
+      if (cmd.includes("mail")) return "Drafting email…";
+      if (cmd.includes("whatsapp") || cmd.includes("message")) return "Preparing message…";
+      if (cmd.includes("search")) return "Searching…";
+      if (cmd.includes("browser") || cmd.includes("url")) return "Opening browser…";
+      return cmd ? `${cmd}…` : "Executing task…";
+    }
+    if (status === "verifying" || status === "observing") return "Verifying result…";
+    if (status === "recovering") return "Recovering…";
+    return null;
+  };
+
+  const taskStatusLabel = getTaskStatusLabel();
+
   return (
-    <div className={`app ${isFloating ? "floating-mode" : ""}`}>
-      {/* ── macOS Titlebar ── */}
+    <div className={`app ${isFloating ? "floating-mode" : ""} ${isFloating && isCompact ? "compact-mode" : ""}`}>
+      {/* ── Mini-Pill Header Bar (Shown exclusively when floating & compact) ── */}
+      {isFloating && isCompact ? (
+        <div className="mini-pill-bar">
+          <div className="mini-pill-drag-region">
+            <div
+              className={`mini-pill-orb ${voiceState}`}
+              onClick={handleOrbClick}
+              title={`Voice state: ${voiceState}. Click to toggle speech.`}
+              role="button"
+              tabIndex={0}
+            />
+            <div className="mini-pill-status">
+              <span className={`mini-pill-status-dot ${isTaskWaitingApproval ? "waiting_approval" : voiceState}`} />
+              <span className="mini-pill-status-text">
+                {isTaskWaitingApproval
+                  ? taskStatusLabel
+                  : taskStatusLabel && (voiceState === "standby" || voiceState === "thinking" || voiceState === "disabled")
+                    ? taskStatusLabel
+                    : voiceState === "wake_detected" ? "Hey Cortex!" :
+                      voiceState === "capturing" ? "Listening…" :
+                        voiceState === "transcribing" ? "Transcribing…" :
+                          voiceState === "thinking" ? "Thinking…" :
+                            voiceState === "speaking" ? "Speaking…" :
+                              voiceState === "confirming" ? "Action Approval" :
+                                voiceState === "standby" ? "Standby" :
+                                  "Voice Off"}
+              </span>
+            </div>
+          </div>
+
+          <div className="mini-pill-actions">
+            {/* Quick Microphone Toggle */}
+            <button
+              className={`mini-pill-btn ${voiceState === "capturing" ? "active" : ""} ${audioEnabled && voiceState === "standby" ? "standby" : ""} ${micBlocked ? "mic-blocked" : ""}`}
+              onClick={handleMicClick}
+              title={
+                micBlocked
+                  ? "Microphone blocked — click to retry"
+                  : voiceState === "capturing"
+                    ? "Stop Listening"
+                    : voiceState === "speaking"
+                      ? "Stop speaking"
+                      : voiceState === "thinking" || voiceState === "transcribing"
+                        ? "Cancel"
+                        : audioEnabled && voiceState === "standby"
+                          ? "Push to Talk (standby)"
+                          : "Enable audio"
+              }
+              aria-label="Toggle Microphone"
+            >
+              {micBlocked ? <MicOff size={14} /> : <Mic size={14} />}
+            </button>
+
+            {/* Expand to Full Floating Assistant / Expand to Review */}
+            <button
+              className={`mini-pill-btn expand-btn ${isTaskWaitingApproval ? "expand-review" : ""}`}
+              onClick={toggleCompactMode}
+              title={
+                isTaskWaitingApproval
+                  ? `Expand to Review (${taskStatusLabel || "Action Approval"})`
+                  : "Expand Assistant (Chat, History & Tasks)"
+              }
+              aria-label={isTaskWaitingApproval ? "Expand to Review Action" : "Expand Assistant"}
+            >
+              <Maximize2 size={13} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ── macOS Titlebar (Hidden in compact-mode) ── */}
       <div className="titlebar">
         <div className="titlebar-brand">
           <div className="titlebar-logo-orb" />
@@ -2670,15 +3215,27 @@ function App() {
             <span className="voice-status-dot" />
             <span>
               {voiceState === "wake_detected" ? "Hey Cortex detected!" :
-               voiceState === "capturing" ? "Listening to command…" :
-               voiceState === "transcribing" ? "Transcribing speech…" :
-               voiceState === "thinking" ? "Thinking…" :
-               voiceState === "speaking" ? "Speaking response…" :
-               voiceState === "confirming" ? "Awaiting your approval…" :
-               voiceState === "standby" ? (wakeWordEnabled ? "Hands-Free ('Hey Cortex')" : "Push-to-Talk Ready") :
-               "Voice Idle"}
+                voiceState === "capturing" ? "Listening to command…" :
+                  voiceState === "transcribing" ? "Transcribing speech…" :
+                    voiceState === "thinking" ? "Thinking…" :
+                      voiceState === "speaking" ? "Speaking response…" :
+                        voiceState === "confirming" ? "Awaiting your approval…" :
+                          voiceState === "standby" ? (wakeWordEnabled ? "Hands-Free ('Hey Cortex')" : "Push-to-Talk Ready") :
+                            "Voice Idle"}
             </span>
           </div>
+
+          {/* Compact Mini-Pill Toggle (When in Floating Mode) */}
+          {isFloating && (
+            <button
+              className="titlebar-btn"
+              onClick={toggleCompactMode}
+              title="Collapse to Mini-Pill"
+              aria-label="Collapse to Mini-Pill"
+            >
+              <Minimize2 size={14} />
+            </button>
+          )}
 
           {/* Floating Assistant Mode Toggle */}
           <button
@@ -2725,11 +3282,17 @@ function App() {
       {/* ── Central Stage ── */}
       <div className="shell">
         <div className="stage">
-          {/* Floating Stop Speaking Pill when active */}
+          {/* Floating Stop Speaking / Cancel Pill when active */}
           {(voiceState === "speaking" || isSpeakingRef.current) && (
             <button className="stop-speaking-pill" onClick={interruptSpeech}>
               <VolumeX size={13} />
               <span>Stop Speaking (Esc)</span>
+            </button>
+          )}
+          {(voiceState === "thinking" || voiceState === "transcribing") && (
+            <button className="stop-speaking-pill" onClick={interruptSpeech}>
+              <VolumeX size={13} />
+              <span>Cancel {voiceState === "transcribing" ? "Transcribing" : "Thinking"} (Esc)</span>
             </button>
           )}
 
@@ -2779,7 +3342,9 @@ function App() {
                           </button>
                           <button
                             className="turn-tool-btn"
-                            onClick={() => navigator.clipboard.writeText(turn.response)}
+                            onClick={async () => {
+                              await writeTextToClipboard(turn.response);
+                            }}
                             title="Copy response"
                           >
                             <Copy size={12} />
@@ -2878,16 +3443,28 @@ function App() {
               <Send size={15} />
             </button>
             <button
-              className={`composer-btn ${listening ? "listening" : ""}`}
+              className={`composer-btn ${listening ? "listening" : ""} ${audioEnabled && !listening && voiceState === "standby" ? "standby" : ""} ${micBlocked ? "mic-blocked" : ""}`}
               onClick={handleMicClick}
               disabled={!localAiReady}
               title={
                 !localAiReady
                   ? localAiStatus
-                  : (audioEnabled ? (listening ? "Mute mic" : "Tap to speak") : "Enable audio first")
+                  : micBlocked
+                    ? "Microphone blocked — click to retry permission"
+                    : voiceState === "speaking"
+                      ? "Stop speaking (Esc)"
+                      : voiceState === "thinking"
+                        ? "Cancel thinking (Esc)"
+                        : voiceState === "transcribing"
+                          ? "Cancel transcribing (Esc)"
+                          : voiceState === "capturing" || listening
+                            ? "Stop listening"
+                            : audioEnabled && voiceState === "standby"
+                              ? "Tap to speak (mic standby)"
+                              : "Enable audio first"
               }
             >
-              {listening ? <MicOff size={15} /> : <Mic size={15} />}
+              {micBlocked ? <MicOff size={15} /> : listening ? <MicOff size={15} /> : <Mic size={15} />}
             </button>
           </div>
         </div>

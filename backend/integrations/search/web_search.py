@@ -202,14 +202,18 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
             with DDGS() as ddgs:
                 results = list(ddgs.text(expanded_q, max_results=max_results))
                 if results:
-                    candidate_results = [
+                    q_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9]{3,}", search_q)} - {"the", "and", "for", "with", "use", "from", "latest", "recent", "about", "what", "best", "compare", "three"}
+                    filtered = [
                         {
                             "title": r.get("title", ""),
                             "href": r.get("href", ""),
                             "body": r.get("body", r.get("snippet", ""))
                         }
                         for r in results
+                        if not q_terms or any(t in (r.get("title", "") + " " + r.get("body", r.get("snippet", ""))).lower() for t in q_terms)
                     ]
+                    if filtered:
+                        candidate_results = filtered
                 if not candidate_results:
                     news = list(ddgs.news(expanded_q, max_results=max_results))
                     if news:

@@ -54,33 +54,35 @@ def test_agent_browser_tools_registered_in_tool_registry(orchestrator):
 
 
 def test_browser_tool_and_aliases_bound_to_agent_browser(orchestrator):
-    """Verifies that generic browser_tool and mcp_browser_* aliases route to Agent Browser."""
+    """Verifies CUA-backed BrowserTool is primary at browser_tool while mcp_browser_* aliases remain bound to Agent Browser."""
+    from backend.tools.browser_tool import BrowserTool
     registry = orchestrator.tool_registry
-    
+
     browser_tool = registry.get_instance("browser_tool")
-    assert isinstance(browser_tool, MCPAgentBrowserToolAdapter)
-    
+    assert isinstance(browser_tool, BrowserTool)
+
+    from backend.mcp.adapter import MCPToolAdapter
     mcp_nav = registry.get_instance("mcp_browser_navigate")
-    assert isinstance(mcp_nav, MCPAgentBrowserToolAdapter)
-    
+    assert isinstance(mcp_nav, MCPToolAdapter)
+
     mcp_snap = registry.get_instance("mcp_browser_snapshot")
     assert isinstance(mcp_snap, MCPAgentBrowserToolAdapter)
-    
+
     mcp_click = registry.get_instance("mcp_browser_click")
-    assert isinstance(mcp_click, MCPAgentBrowserToolAdapter)
+    assert isinstance(mcp_click, MCPToolAdapter)
 
 
 def test_autonomous_planner_prioritizes_agent_browser(orchestrator):
-    """Verifies AutonomousPlanner selects official agent_browser_* tools for OPEN_URL."""
+    """Verifies AutonomousPlanner selects CUA-backed browser_tool when cua-driver is active, and falls back to agent_browser_* when absent."""
     planner = AutonomousPlanner(orchestrator.tool_registry)
     plan = planner.plan(
-        goal="Open https://example.com using Agent Browser and tell me the page title.",
+        goal="Open https://example.com and tell me the page title.",
         command=TaskCommand.OPEN_URL,
         params={"url": "https://example.com"},
     )
     assert len(plan.steps) >= 2
-    assert plan.steps[0].tool == "agent_browser_open"
-    assert plan.steps[1].tool == "agent_browser_snapshot"
+    assert plan.steps[0].tool == "browser_tool"
+    assert plan.steps[1].tool == "browser_tool"
 
 
 def test_agent_browser_navigation_execution(orchestrator):
@@ -129,9 +131,10 @@ def test_agent_browser_error_handling_no_silent_fallback(orchestrator):
     assert res_fail.ok is False
     assert res_fail.error in ("SecurityViolation", "NavigationError", "DNSResolutionError")
 
-    # 3. Confirm engine remains Agent Browser
+    # 3. Confirm primary browser_tool remains CUA-backed BrowserTool (no silent engine switch)
+    from backend.tools.browser_tool import BrowserTool
     current_browser_tool = orchestrator.tool_registry.get_instance("browser_tool")
-    assert isinstance(current_browser_tool, MCPAgentBrowserToolAdapter)
+    assert isinstance(current_browser_tool, BrowserTool)
 
 
 def test_native_tools_remain_functional(orchestrator):
@@ -221,4 +224,39 @@ def test_generic_passthrough_live_execution(orchestrator):
     res_read = read_tool.execute({"url": "https://example.com"}, None)
     assert res_read.ok is True
     assert "Example Domain" in res_read.message or "documentation examples" in res_read.message
+
+
+def test_cua_priority_and_controlled_fallback(orchestrator):
+    """Verifies CUA priority when active and controlled fallback to agent_browser when CUA is absent."""
+    from backend.tools.registry import ToolRegistry
+    assert orchestrator.automation._cua_available() is True
+
+    # Controlled fallback: registry without cua-driver selects agent_browser_open
+    fallback_reg = ToolRegistry()
+    ab_open = orchestrator.tool_registry.get_instance("agent_browser_open")
+    ab_snap = orchestrator.tool_registry.get_instance("agent_browser_snapshot")
+    fallback_reg.register_instance("agent_browser_open", ab_open)
+    fallback_reg.register_instance("agent_browser_snapshot", ab_snap)
+    fb_planner = AutonomousPlanner(fallback_reg)
+    fb_plan = fb_planner.plan(
+        goal="Open https://example.com",
+        command=TaskCommand.OPEN_URL,
+        params={"url": "https://example.com"},
+    )
+    assert fb_plan.steps[0].tool == "agent_browser_open"
+    assert fb_plan.steps[1].tool == "agent_browser_snapshot"
+
+
+def test_cua_no_silent_success_on_refusal_or_stale_token(orchestrator):
+    """Verifies CUA refusals and stale tokens return ok=False without silent success."""
+    bp = orchestrator.tool_registry.get_instance("mcp__cua-driver__browser_prepare")
+    assert bp is not None
+    res_refused = bp.execute({"strategy": {"kind": "existing_profile"}, "pid": 1}, None)
+    assert res_refused.ok is False
+
+    click_tool = orchestrator.tool_registry.get_instance("mcp__cua-driver__click")
+    assert click_tool is not None
+    res_stale = click_tool.execute({"element_token": "s00000000:999"}, None)
+    assert res_stale.ok is False
+
 

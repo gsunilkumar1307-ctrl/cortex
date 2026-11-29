@@ -54,6 +54,9 @@ class AutonomousPlanner:
                     "attachments": attachments,
                     "cc": cc,
                     "bcc": bcc,
+                    "task_id": params.get("task_id"),
+                    "approved_hash": params.get("approved_hash") or params.get("approval_hash"),
+                    "draft_version": params.get("draft_version", 1),
                 },
                 expected_result=f"Email {'delivered to' if is_approval else 'drafted for'} {rec}",
                 risk_level=RiskLevel.HIGH if is_approval else RiskLevel.LOW,
@@ -191,7 +194,8 @@ class AutonomousPlanner:
             if not url and params.get("target"):
                 url = params.get("target")
 
-            nav_tool = (
+            cua_primary = self._has_tool("mcp__cua-driver__browser_prepare")
+            nav_tool = "browser_tool" if cua_primary else (
                 "agent_browser_open" if self._has_tool("agent_browser_open") else (
                     "mcp_agent_browser_open" if self._has_tool("mcp_agent_browser_open") else (
                         "mcp_browser_navigate" if self._has_tool("mcp_browser_navigate") else (
@@ -200,7 +204,7 @@ class AutonomousPlanner:
                     )
                 )
             )
-            snap_tool = (
+            snap_tool = "browser_tool" if cua_primary else (
                 "agent_browser_snapshot" if self._has_tool("agent_browser_snapshot") else (
                     "mcp_agent_browser_snapshot" if self._has_tool("mcp_agent_browser_snapshot") else (
                         "mcp_browser_snapshot" if self._has_tool("mcp_browser_snapshot") else (
@@ -209,7 +213,7 @@ class AutonomousPlanner:
                     )
                 )
             )
-            type_tool = (
+            type_tool = "browser_tool" if cua_primary else (
                 "agent_browser_type" if self._has_tool("agent_browser_type") else (
                     "mcp_agent_browser_type" if self._has_tool("mcp_agent_browser_type") else (
                         "mcp_browser_type" if self._has_tool("mcp_browser_type") else (
@@ -218,7 +222,7 @@ class AutonomousPlanner:
                     )
                 )
             )
-            click_tool = (
+            click_tool = "browser_tool" if cua_primary else (
                 "agent_browser_click" if self._has_tool("agent_browser_click") else (
                     "mcp_agent_browser_click" if self._has_tool("mcp_agent_browser_click") else (
                         "mcp_browser_click" if self._has_tool("mcp_browser_click") else (
@@ -250,6 +254,7 @@ class AutonomousPlanner:
                     inputs={
                         "action": "type",
                         "target": params.get("search_target") or "search",
+                        "selector": params.get("search_target") or "search",
                         "text": query,
                         "submit": True,
                         "site": params.get("site", ""),
@@ -278,6 +283,7 @@ class AutonomousPlanner:
                     inputs={
                         "action": "click",
                         "target": "media_result",
+                        "selector": "media_result",
                         "query": query,
                     },
                     expected_result=f"Opened media result for '{query}'",
@@ -350,6 +356,7 @@ class AutonomousPlanner:
                     inputs={
                         "action": "type",
                         "target": params.get("search_target") or "search",
+                        "selector": params.get("search_target") or "search",
                         "text": query,
                         "submit": True,
                         "site": params.get("site", ""),
@@ -389,7 +396,7 @@ class AutonomousPlanner:
             step2 = PlanStep(
                 action=f"Capture page snapshot for {url}",
                 tool=snap_tool,
-                inputs={"action": "snapshot"},
+                inputs={"action": "snapshot", "url": url},
                 expected_result=f"Accessible page elements captured for {url}",
                 risk_level=RiskLevel.LOW,
                 verification_method="browser_snapshot_check",
@@ -401,7 +408,8 @@ class AutonomousPlanner:
 
         elif command == TaskCommand.BROWSER_CLICK:
             target = params.get("target") or params.get("selector") or "target"
-            tool = (
+            cua_primary = self._has_tool("mcp__cua-driver__browser_prepare") or (self._has_tool("browser_tool") and not self._has_tool("agent_browser_click"))
+            tool = "browser_tool" if cua_primary else (
                 "agent_browser_click" if self._has_tool("agent_browser_click") else (
                     "mcp_agent_browser_click" if self._has_tool("mcp_agent_browser_click") else (
                         "mcp_browser_click" if self._has_tool("mcp_browser_click") else (
@@ -427,7 +435,8 @@ class AutonomousPlanner:
         elif command == TaskCommand.BROWSER_TYPE:
             target = params.get("target") or params.get("selector") or "target"
             text = params.get("text", "")
-            tool = (
+            cua_primary = self._has_tool("mcp__cua-driver__browser_prepare") or (self._has_tool("browser_tool") and not self._has_tool("agent_browser_type"))
+            tool = "browser_tool" if cua_primary else (
                 "agent_browser_type" if self._has_tool("agent_browser_type") else (
                     "mcp_agent_browser_type" if self._has_tool("mcp_agent_browser_type") else (
                         "mcp_browser_type" if self._has_tool("mcp_browser_type") else (
@@ -451,7 +460,8 @@ class AutonomousPlanner:
             return Plan(goal=goal, steps=[step])
 
         elif command == TaskCommand.BROWSER_SCRAPE:
-            tool = (
+            cua_primary = self._has_tool("mcp__cua-driver__browser_prepare") or (self._has_tool("browser_tool") and not self._has_tool("agent_browser_snapshot"))
+            tool = "browser_tool" if cua_primary else (
                 "agent_browser_snapshot" if self._has_tool("agent_browser_snapshot") else (
                     "mcp_agent_browser_snapshot" if self._has_tool("mcp_agent_browser_snapshot") else (
                         "mcp_browser_snapshot" if self._has_tool("mcp_browser_snapshot") else (

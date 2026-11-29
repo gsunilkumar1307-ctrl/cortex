@@ -41,7 +41,10 @@ class BrowserTool(BaseTool):
     def execute(self, inputs: dict[str, Any], context: TaskContext | None = None) -> ExecutionResult:
         start_time = time.time()
         command = inputs.get("command")
-        params = inputs.get("params", {})
+        params = dict(inputs.get("params") or {})
+        for k, v in inputs.items():
+            if k not in ("command", "params", "step_id", "task_id", "approval_hash", "approved_hash") and k not in params:
+                params[k] = v
         step_id = inputs.get("step_id", "browser-step")
 
         if not self.automation:
@@ -52,6 +55,28 @@ class BrowserTool(BaseTool):
                 command = TaskCommand(command)
             except ValueError:
                 command = TaskCommand.OPEN_URL
+
+        action = params.get("action") or inputs.get("action")
+        if action == "snapshot":
+            command = TaskCommand.BROWSER_SCRAPE
+        elif action == "click":
+            command = TaskCommand.BROWSER_CLICK
+        elif action in ("type", "fill"):
+            command = TaskCommand.BROWSER_TYPE
+        elif action == "navigate":
+            command = TaskCommand.OPEN_URL
+        elif action == "close":
+            if hasattr(self.automation, "_browser_close"):
+                res = self.automation._browser_close(params.get("session"))
+                duration_ms = (time.time() - start_time) * 1000
+                return ExecutionResult(
+                    step_id=step_id,
+                    ok=res.ok,
+                    message=res.message,
+                    data=res.data or {},
+                    error=None if res.ok else res.message,
+                    duration_ms=duration_ms,
+                )
 
         res = self.automation.execute(command, params)
         duration_ms = (time.time() - start_time) * 1000
@@ -66,7 +91,7 @@ class BrowserTool(BaseTool):
         )
 
     def observe(self, inputs: dict[str, Any], execution_result: ExecutionResult) -> Observation:
-        url = inputs.get("params", {}).get("url", "")
+        url = (inputs.get("params") or {}).get("url") or inputs.get("url") or (execution_result.data or {}).get("url") or ""
         return Observation(
             target=f"browser:{url or 'page'}",
             state_data={"url": url, "ok": execution_result.ok},

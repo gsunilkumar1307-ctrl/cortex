@@ -189,4 +189,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# Ensure electron runs in application mode, not Node CLI mode
+unset ELECTRON_RUN_AS_NODE 2>/dev/null || true
+
 npm run electron --prefix "$DESKTOP_DIR"

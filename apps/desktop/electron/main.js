@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, session, systemPreferences, screen, shell } from "electron";
+import { app, BrowserWindow, ipcMain, globalShortcut, session, systemPreferences, screen, shell, clipboard } from "electron";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
@@ -10,7 +10,29 @@ const preloadPath = path.join(__dirname, "preload.cjs");
 let mainWin = null;
 let hudWin = null;
 let isFloatingMode = false;
+let isCompactFloating = false;
 let standardBounds = { width: 1120, height: 760, x: undefined, y: undefined };
+let lastFloatingPosition = null;
+let lastExpandedPosition = null;
+
+function clampToBounds(targetBounds, displayBounds) {
+  const width = Math.min(targetBounds.width, displayBounds.width);
+  const height = Math.min(targetBounds.height, displayBounds.height);
+  const maxX = displayBounds.x + displayBounds.width - width;
+  const maxY = displayBounds.y + displayBounds.height - height;
+  const clampedX = Math.max(displayBounds.x, Math.min(targetBounds.x ?? (maxX - 24), maxX));
+  const clampedY = Math.max(displayBounds.y, Math.min(targetBounds.y ?? (displayBounds.y + 48), maxY));
+  return { x: Math.round(clampedX), y: Math.round(clampedY), width: Math.round(width), height: Math.round(height) };
+}
+
+function getTargetDisplay() {
+  try {
+    const point = screen.getCursorScreenPoint();
+    return screen.getDisplayNearestPoint(point) || screen.getPrimaryDisplay();
+  } catch {
+    return screen.getPrimaryDisplay();
+  }
+}
 
 function getSessionSecret() {
   if (process.env.CORTEX_SESSION_SECRET) {
@@ -71,6 +93,7 @@ function createMainWindow() {
     },
   });
 
+  // Existing window creation logic unchanged
   mainWin.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://127.0.0.1:5173") || url.startsWith("http://localhost:5173")) {
       return { action: "allow" };
@@ -91,6 +114,14 @@ function createMainWindow() {
   });
 
   mainWin.loadURL(process.env.CORTEX_DESKTOP_URL || "http://127.0.0.1:5173");
+
+  // Track user-dragged position in floating mode
+  mainWin.on("moved", () => {
+    if (mainWin && isFloatingMode) {
+      const bounds = mainWin.getBounds();
+      lastFloatingPosition = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    }
+  });
 
   mainWin.on("close", () => {
     mainWin = null;
@@ -118,9 +149,7 @@ function createHudWindow() {
     },
   });
 
-  hudWin.loadURL(
-    (process.env.CORTEX_DESKTOP_URL || "http://127.0.0.1:5173") + "#hud"
-  );
+  hudWin.loadURL((process.env.CORTEX_DESKTOP_URL || "http://127.0.0.1:5173") + "#hud");
   hudWin.setIgnoreMouseEvents(true, { forward: true });
   hudWin.hide();
 }
@@ -128,7 +157,6 @@ function createHudWindow() {
 app.whenReady().then(() => {
   setupPermissions();
 
-  // Attach session token automatically to backend requests without exposing it to the renderer
   const sessionSecret = getSessionSecret();
   if (sessionSecret && session.defaultSession) {
     const authorizedOrigin = (process.env.CORTEX_API_ORIGIN || "http://127.0.0.1:8765").replace(/\/+$/, "");
@@ -142,7 +170,6 @@ app.whenReady().then(() => {
       (details, callback) => {
         try {
           const reqUrl = new URL(details.url);
-          // Strict origin validation: prevent leaking token across redirect or alternate port/host
           if (
             reqUrl.origin === authorizedOrigin ||
             reqUrl.origin === "http://127.0.0.1:8765" ||
@@ -161,7 +188,6 @@ app.whenReady().then(() => {
   createMainWindow();
   createHudWindow();
 
-  // Global shortcut: ⌘K or Ctrl+K to toggle command palette
   globalShortcut.register("CommandOrControl+K", () => {
     if (mainWin) {
       mainWin.webContents.send("toggle-palette");
@@ -169,22 +195,59 @@ app.whenReady().then(() => {
     }
   });
 
-  // Global shortcut: Option+Space (or Alt+Space) to summon/dismiss Cortex from anywhere
-  try {
-    globalShortcut.register("Alt+Space", () => {
-      if (mainWin) {
-        if (mainWin.isVisible() && mainWin.isFocused()) {
-          mainWin.hide();
-        } else {
-          mainWin.show();
-          mainWin.focus();
+  globalShortcut.register("Alt+Space", () => {
+    if (mainWin) {
+      if (mainWin.isVisible() && mainWin.isFocused()) {
+        mainWin.hide();
+      } else {
+        if (isFloatingMode) {
+          const targetDisplay = getTargetDisplay();
+          const workArea = targetDisplay.workArea;
+          const floatWidth = isCompactFloating ? 320 : 430;
+          const floatHeight = isCompactFloating ? 72 : Math.min(720, workArea.height - 64);
+          const targetBounds = lastFloatingPosition || {
+            x: workArea.x + workArea.width - floatWidth - 24,
+            y: workArea.y + 48,
+            width: floatWidth,
+            height: floatHeight,
+          };
+          const finalBounds = clampToBounds(targetBounds, workArea);
+          mainWin.setBounds(finalBounds);
         }
+        mainWin.show();
+        mainWin.focus();
       }
-    });
-  } catch (err) {
-    console.warn("[electron] Could not register Alt+Space global shortcut:", err);
-  }
+    }
+  });
 });
+
+// Helper to initialize floating mode (shared logic)
+function initFloatingMode() {
+  isFloatingMode = true;
+  mainWin.setMinimumSize(320, 72);
+  const targetDisplay = getTargetDisplay();
+  const workArea = targetDisplay.workArea;
+  const floatWidth = 430;
+  const floatHeight = Math.min(720, workArea.height - 64);
+  const targetBounds = lastFloatingPosition || {
+    x: workArea.x + workArea.width - floatWidth - 24,
+    y: workArea.y + 48,
+    width: floatWidth,
+    height: floatHeight,
+  };
+  const finalBounds = clampToBounds(targetBounds, workArea);
+  if (process.platform === "darwin") {
+    try {
+      mainWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      mainWin.setFullScreenable(false);
+    } catch (e) {
+      console.warn("[electron] Error configuring Spaces visibility:", e);
+    }
+  }
+  mainWin.setAlwaysOnTop(true, "floating");
+  mainWin.setBounds(finalBounds);
+  lastFloatingPosition = { ...finalBounds };
+}
 
 // ─── Floating Assistant Mode Controls ──────────────────────────────────────────
 ipcMain.on("set-window-mode", (event, mode) => {
@@ -193,35 +256,88 @@ ipcMain.on("set-window-mode", (event, mode) => {
     if (!isFloatingMode) {
       standardBounds = mainWin.getBounds();
     }
-    isFloatingMode = true;
-    const primaryDisplay = screen.getPrimaryDisplay();
-    const { width: screenWidth, height: screenHeight } = primaryDisplay.workAreaSize;
-    const floatWidth = 430;
-    const floatHeight = Math.min(720, screenHeight - 64);
-    
-    mainWin.setAlwaysOnTop(true, "floating");
-    mainWin.setBounds({
-      x: Math.max(0, screenWidth - floatWidth - 24),
-      y: 48,
-      width: floatWidth,
-      height: floatHeight,
-    });
+    initFloatingMode();
     mainWin.webContents.send("window-mode-changed", "floating");
   } else {
     isFloatingMode = false;
+    mainWin.setMinimumSize(400, 520);
+    if (process.platform === "darwin") {
+      try {
+        mainWin.setVisibleOnAllWorkspaces(false);
+        mainWin.setFullScreenable(true);
+      } catch (e) {
+        console.warn("[electron] Error resetting Spaces visibility:", e);
+      }
+    }
     mainWin.setAlwaysOnTop(false);
-    if (standardBounds.width && standardBounds.height) {
-      mainWin.setBounds(standardBounds);
+    if (standardBounds && standardBounds.width && standardBounds.height) {
+      const targetDisplay = getTargetDisplay();
+      const workArea = targetDisplay.workArea;
+      const finalStandard = clampToBounds(standardBounds, workArea);
+      mainWin.setBounds(finalStandard);
     } else {
       mainWin.setSize(1120, 760);
       mainWin.center();
     }
     mainWin.webContents.send("window-mode-changed", "standard");
+    // Notify renderer that compact mode is off when exiting standard
+    mainWin.webContents.send("floating-compact-changed", false);
   }
 });
 
 ipcMain.handle("get-window-mode", () => {
   return isFloatingMode ? "floating" : "standard";
+});
+
+// ─── Compact Mini-Pill Controls (Phase 2.1) ──────────────────────────────────
+ipcMain.on("set-floating-compact", (event, isCompact) => {
+  if (!mainWin || !isFloatingMode) return;
+  const compactBool = Boolean(isCompact);
+  if (isCompactFloating === compactBool) return;
+
+  const targetDisplay = getTargetDisplay();
+  const workArea = targetDisplay.workArea;
+
+  if (compactBool) {
+    const currentBounds = mainWin.getBounds();
+    lastExpandedPosition = { ...currentBounds };
+    isCompactFloating = true;
+    mainWin.setMinimumSize(320, 72);
+    const pillWidth = 320;
+    const pillHeight = 72;
+    const targetX = currentBounds.x + currentBounds.width - pillWidth;
+    const targetY = currentBounds.y;
+    const clamped = clampToBounds({ x: targetX, y: targetY, width: pillWidth, height: pillHeight }, workArea);
+    mainWin.setBounds(clamped);
+    lastFloatingPosition = { ...clamped };
+  } else {
+    isCompactFloating = false;
+    const floatWidth = 430;
+    const floatHeight = Math.min(720, workArea.height - 64);
+    let targetBounds = lastExpandedPosition || {
+      x: workArea.x + workArea.width - floatWidth - 24,
+      y: workArea.y + 48,
+      width: floatWidth,
+      height: floatHeight,
+    };
+    if (lastFloatingPosition) {
+      targetBounds = {
+        x: lastFloatingPosition.x + lastFloatingPosition.width - floatWidth,
+        y: lastFloatingPosition.y,
+        width: floatWidth,
+        height: floatHeight,
+      };
+    }
+    const clamped = clampToBounds(targetBounds, workArea);
+    mainWin.setBounds(clamped);
+    lastFloatingPosition = { ...clamped };
+  }
+
+  mainWin.webContents.send("floating-compact-changed", isCompactFloating);
+});
+
+ipcMain.handle("get-floating-compact", () => {
+  return Boolean(isCompactFloating);
 });
 
 // Secure external browser navigation
@@ -231,6 +347,18 @@ ipcMain.handle("open-external", async (_, url) => {
     return true;
   }
   return false;
+});
+
+// Secure system clipboard bridge
+ipcMain.handle("copy-to-clipboard", async (_, text) => {
+  if (typeof text !== "string") return false;
+  try {
+    clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    console.error("Failed to write to system clipboard in main process:", err);
+    return false;
+  }
 });
 
 // HUD IPC bridge

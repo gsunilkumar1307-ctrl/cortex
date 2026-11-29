@@ -6,6 +6,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, date, timedelta, time as dtime
 from typing import Any, Optional
@@ -30,18 +31,23 @@ except ImportError:
 
 _draft_records: list[dict[str, Any]] = []
 _sent_records: list[dict[str, Any]] = []
+_consumed_email_approval_tokens: set[str] = set()
+_consumed_email_approval_tokens_lock = threading.Lock()
 
 
 def clear_mail_records(db_path: Optional[str] = None) -> None:
     _draft_records.clear()
     _sent_records.clear()
+    with _consumed_email_approval_tokens_lock:
+        _consumed_email_approval_tokens.clear()
     try:
         from backend.persistence.task_store import TaskStore
         target_path = db_path or "cortex-memory.sqlite3"
         if os.path.exists(target_path):
             ts = TaskStore(target_path)
             with ts._connect() as conn:
-                conn.execute("DELETE FROM mail_send_attempts")
+                conn.execute("DELETE FROM mail_send_attempts;")
+                conn.execute("DELETE FROM approvals;")
                 conn.commit()
     except Exception:
         pass
@@ -327,10 +333,11 @@ def _sort_emails_by_date_desc(emails: list[dict[str, Any]]) -> list[dict[str, An
 class MailAutomation:
     """Automates Apple Mail (macOS) and Gmail for reading, drafting, and sending emails."""
 
-    def __init__(self, dry_run: bool = False, mcp_manager: Any = None) -> None:
+    def __init__(self, dry_run: bool = False, mcp_manager: Any = None, task_store: Any = None) -> None:
         self.system = platform.system().lower()
         self.dry_run = dry_run
         self.mcp_manager = mcp_manager
+        self.task_store = task_store
         self._sent_records: list[dict[str, Any]] = _sent_records
         self._draft_records: list[dict[str, Any]] = _draft_records
         self._manager = None
@@ -538,6 +545,18 @@ class MailAutomation:
         except Exception as e:
             return {"ok": False, "emails": [], "message": f"Could not access Apple Mail: {e}"}
 
+    def _is_explicit_native_gmail(self, account: str = "") -> bool:
+        """Determines if the account explicitly specifies native Gmail API integration.
+        Accounts inside Apple Mail (even with @gmail.com or 'Google' in label) are NOT native Gmail.
+        """
+        acc_lower = (account or "").lower().strip()
+        if acc_lower.startswith("gmail_api:") or acc_lower.startswith("provider:gmail") or acc_lower == "native_gmail":
+            return True
+        gmail_prov = getattr(self.manager, "gmail", None)
+        if gmail_prov and getattr(gmail_prov, "is_authenticated", lambda: False)() and getattr(self, "_prefer_native_gmail", False):
+            return True
+        return False
+
     def draft_mail(
         self,
         recipient: str,
@@ -562,9 +581,8 @@ class MailAutomation:
                 if att_path and not os.path.exists(att_path):
                     return {"ok": False, "message": f"Attachment file not found: {att_path}", "error": f"Attachment file not found: {att_path}"}
 
-        # Route to Gmail provider if account indicates Gmail
-        acc_lower = (account or "").lower()
-        if "gmail" in acc_lower or "@gmail.com" in acc_lower:
+        # Route to Gmail provider ONLY if explicitly targeted as native Gmail API
+        if self._is_explicit_native_gmail(account):
             gmail_prov = self.manager.gmail
             res = gmail_prov.create_draft(
                 recipient=recipient,
@@ -743,8 +761,8 @@ class MailAutomation:
         old_subject: str = "",
     ) -> dict[str, Any]:
         """Updates an existing draft in Apple Mail or Gmail without duplicate draft accumulation."""
-        acc_lower = (account or "").lower()
-        if "gmail" in acc_lower or "@gmail.com" in acc_lower:
+        # Route to Gmail provider ONLY if explicitly targeted as native Gmail API
+        if self._is_explicit_native_gmail(account):
             res = self.manager.gmail.update_draft(
                 draft_id=draft_id,
                 recipient=recipient,
@@ -806,6 +824,11 @@ class MailAutomation:
         attachments: list[str] | None = None,
         cc: list[str] | None = None,
         bcc: list[str] | None = None,
+        approved_hash: str | None = None,
+        task_id: str | None = None,
+        draft_version: int | None = None,
+        in_reply_to: str | None = None,
+        references: list[str] | None = None,
     ) -> dict[str, Any]:
         """
         Sends an email directly via Apple Mail or Gmail.
@@ -822,6 +845,111 @@ class MailAutomation:
             }
         subject = subject or "No Subject"
         body = body or ""
+
+        # ── Mandatory P7.5.3 Safety Gate ──
+        if not is_real_email_send_allowed():
+            logger.warning("MailAutomation: Outbound email sending blocked by safety policy. CORTEX_ALLOW_REAL_EMAIL_SEND is not '1'.")
+            return {
+                "ok": False,
+                "status": MailDeliveryStatus.BLOCKED.value,
+                "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                "message": "Outbound email sending blocked by safety policy. CORTEX_ALLOW_REAL_EMAIL_SEND is not '1'.",
+                "error": "SEND_BLOCKED_BY_POLICY",
+            }
+
+        # ── Cryptographic Approval Verification Boundary ──
+        if not approved_hash:
+            return {
+                "ok": False,
+                "status": MailDeliveryStatus.BLOCKED.value,
+                "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                "message": "Security policy violation: explicit cryptographic approval token is required before sending email.",
+                "error": "APPROVAL_REQUIRED",
+            }
+
+        # Canonical hash verification: recipient, subject, body, account, cc, bcc, attachments, draft_version
+        try:
+            from backend.agent.email_engine import EmailDraft
+        except ImportError:
+            try:
+                from agent.email_engine import EmailDraft
+            except ImportError:
+                EmailDraft = None
+
+        if EmailDraft is not None:
+            expected_hash = EmailDraft(
+                recipient=recipient,
+                subject=subject,
+                body=body,
+                sender_account=account,
+                attachments=attachments or [],
+                cc=cc or [],
+                bcc=bcc or [],
+                in_reply_to=in_reply_to,
+                references=references or [],
+                draft_version=draft_version or 1,
+            ).compute_hash()
+            if approved_hash != expected_hash:
+                return {
+                    "ok": False,
+                    "status": MailDeliveryStatus.BLOCKED.value,
+                    "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                    "message": "Security violation: approval token mismatch. Parameters modified after approval.",
+                    "error": "APPROVAL_MISMATCH",
+                }
+
+        # ── Mandatory Task ID & TaskStore Boundaries ──
+        if not task_id:
+            return {
+                "ok": False,
+                "status": MailDeliveryStatus.BLOCKED.value,
+                "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                "message": "Security policy violation: task_id is mandatory to verify durable approval record.",
+                "error": "APPROVAL_REQUIRED",
+            }
+
+        ts = getattr(self, "task_store", None)
+        if ts is None:
+            return {
+                "ok": False,
+                "status": MailDeliveryStatus.BLOCKED.value,
+                "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                "message": "Security policy violation: TaskStore is unavailable. Cannot verify durable approval.",
+                "error": "TASK_STORE_UNAVAILABLE",
+            }
+
+        # Check in-memory replay protection with thread lock
+        with _consumed_email_approval_tokens_lock:
+            if approved_hash in _consumed_email_approval_tokens:
+                return {
+                    "ok": False,
+                    "status": MailDeliveryStatus.BLOCKED.value,
+                    "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                    "message": "Security violation: approval token has already been consumed. Replay rejected.",
+                    "error": "APPROVAL_REPLAY",
+                }
+
+        # Mandatory TaskStore Approval Consumption (atomically consumes pending record)
+        ok, reason = ts.consume_approval(task_id, approved_hash, draft_version=draft_version)
+        if not ok:
+            if "expired" in reason.lower():
+                err_code = "APPROVAL_EXPIRED"
+            elif "already consumed" in reason.lower() or "replay" in reason.lower() or "concurrent" in reason.lower():
+                err_code = "APPROVAL_REPLAY"
+            elif "draft version" in reason.lower():
+                err_code = "DRAFT_VERSION_MISMATCH"
+            else:
+                err_code = "APPROVAL_INVALID"
+            return {
+                "ok": False,
+                "status": MailDeliveryStatus.BLOCKED.value,
+                "delivery_status": MailDeliveryStatus.BLOCKED.value,
+                "message": f"Security violation: {reason}",
+                "error": err_code,
+            }
+
+        with _consumed_email_approval_tokens_lock:
+            _consumed_email_approval_tokens.add(approved_hash)
 
         if attachments:
             for att_path in attachments:

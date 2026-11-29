@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,7 @@ class TaskStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._seq = 0
+        self._lock = threading.RLock()
         self._init_connection_and_migrate()
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -957,61 +959,115 @@ class TaskStore:
         payload_hash: str,
         expires_in_seconds: int = 900,  # 15 minutes
         metadata: dict[str, Any] | None = None,
+        draft_version: int | None = None,
     ) -> str:
-        approval_id = str(uuid4())
-        now = datetime.now(timezone.utc)
-        expires = now + timedelta(seconds=expires_in_seconds)
-        with self._get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO approvals (
-                    id, task_id, payload_hash, status, created_at, expires_at, metadata_json
-                ) VALUES (?, ?, ?, 'pending', ?, ?, ?);
-                """,
-                (
-                    approval_id,
-                    task_id,
-                    payload_hash,
-                    now.isoformat(),
-                    expires.isoformat(),
-                    json.dumps(metadata or {}),
-                ),
-            )
+        meta = dict(metadata or {})
+        if draft_version is not None:
+            meta["draft_version"] = draft_version
+        with self._lock:
+            with self._get_connection() as conn:
+                # Idempotency guard: return existing pending approval if already registered
+                cur = conn.execute(
+                    """
+                    SELECT id FROM approvals
+                    WHERE task_id = ? AND payload_hash = ? AND status = 'pending'
+                    ORDER BY created_at DESC LIMIT 1;
+                    """,
+                    (task_id, payload_hash),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return existing["id"]
+
+                approval_id = str(uuid4())
+                now = datetime.now(timezone.utc)
+                expires = now + timedelta(seconds=expires_in_seconds)
+                conn.execute(
+                    """
+                    INSERT INTO approvals (
+                        id, task_id, payload_hash, status, created_at, expires_at, metadata_json
+                    ) VALUES (?, ?, ?, 'pending', ?, ?, ?);
+                    """,
+                    (
+                        approval_id,
+                        task_id,
+                        payload_hash,
+                        now.isoformat(),
+                        expires.isoformat(),
+                        json.dumps(meta),
+                    ),
+                )
         return approval_id
 
-    def consume_approval(self, task_id: str, payload_hash: str) -> tuple[bool, str]:
+    def consume_approval(
+        self,
+        task_id: str,
+        payload_hash: str,
+        draft_version: int | None = None,
+    ) -> tuple[bool, str]:
         """
         Atomically check and consume approval.
         Returns: (success: bool, reason: str)
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._get_connection() as conn:
-            cur = conn.execute(
-                """
-                SELECT id, status, expires_at, payload_hash
-                FROM approvals
-                WHERE task_id = ? AND payload_hash = ?
-                ORDER BY created_at DESC LIMIT 1;
-                """,
-                (task_id, payload_hash),
-            )
-            row = cur.fetchone()
-            if not row:
-                return False, "No approval record found matching payload hash."
-            if row["status"] == "consumed":
-                return False, "Approval already consumed (replay detected)."
-            if row["status"] != "pending":
-                return False, f"Approval is not active (status: {row['status']})."
-            if row["expires_at"] < now_iso:
-                conn.execute("UPDATE approvals SET status = 'expired' WHERE id = ?;", (row["id"],))
-                return False, "Approval has expired."
+        with self._lock:
+            with self._get_connection() as conn:
+                # Check global consumption / replay protection across all tasks
+                replay_cur = conn.execute(
+                    """
+                    SELECT id, task_id, status FROM approvals
+                    WHERE payload_hash = ? AND status = 'consumed'
+                    LIMIT 1;
+                    """,
+                    (payload_hash,),
+                )
+                if replay_cur.fetchone():
+                    return False, "Approval already consumed (cross-task or replay detected)."
 
-            # Atomically mark consumed
-            conn.execute(
-                "UPDATE approvals SET status = 'consumed', consumed_at = ? WHERE id = ?;",
-                (now_iso, row["id"]),
-            )
-            return True, "Approval consumed successfully."
+                cur = conn.execute(
+                    """
+                    SELECT id, status, expires_at, payload_hash, metadata_json
+                    FROM approvals
+                    WHERE task_id = ? AND payload_hash = ?
+                    ORDER BY created_at DESC LIMIT 1;
+                    """,
+                    (task_id, payload_hash),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return False, "No approval record found matching task and payload hash."
+                if row["status"] == "consumed":
+                    return False, "Approval already consumed (replay detected)."
+                if row["status"] != "pending":
+                    return False, f"Approval is not active (status: {row['status']})."
+                if row["expires_at"] < now_iso:
+                    conn.execute("UPDATE approvals SET status = 'expired' WHERE id = ?;", (row["id"],))
+                    return False, "Approval has expired."
+
+                # Verify draft_version binding if recorded or requested
+                meta = {}
+                if row["metadata_json"]:
+                    try:
+                        meta = json.loads(row["metadata_json"])
+                    except Exception:
+                        meta = {}
+                rec_ver = meta.get("draft_version")
+                if draft_version is not None and rec_ver is not None and draft_version != rec_ver:
+                    return False, f"Draft version mismatch: approved version {rec_ver} does not match requested version {draft_version}."
+
+                # Atomically mark consumed with conditional status check
+                update_cur = conn.execute(
+                    """
+                    UPDATE approvals
+                    SET status = 'consumed', consumed_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (now_iso, row["id"]),
+                )
+                if update_cur.rowcount != 1:
+                    return False, "Approval already consumed (concurrent race detected)."
+
+                return True, "Approval consumed successfully."
 
     # ── Structured Audit Events (Metadata-first, no credentials) ──────────────
 

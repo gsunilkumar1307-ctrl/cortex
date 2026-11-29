@@ -41,6 +41,8 @@ class VerifiedWhatsAppContactResolutionTests(unittest.TestCase):
         self.memory = EncryptedMemoryStore(self.db_path)
         self.task_store = TaskStore(self.db_path)
         self.device = DeviceAutomation(dry_run=True)
+        # Mock single mail account so email drafting does not halt for multi-account selection
+        self.device.mail.get_accounts = lambda: [{"name": "Default Account", "email": "user@mac.local"}]
 
         # Standard authorized contact store
         self.contact_store = UserAuthorizedContactStore(
@@ -60,6 +62,11 @@ class VerifiedWhatsAppContactResolutionTests(unittest.TestCase):
         self.orch = CortexOrchestrator(self.device, self.memory, use_gemini=False)
         self.orch.recipient_resolver = self.resolver
         self.orch.task_store = self.task_store
+
+    def tearDown(self) -> None:
+        self.orch._pending_tasks.clear()
+        self.orch._current_task_id = None
+        self.orch.pending_action = None
 
     def test_wa_contact_01_exact_saved_contact_resolves_actual_number(self) -> None:
         """WA-CONTACT-01: Exact saved contact resolves to the source record's actual number."""

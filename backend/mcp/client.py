@@ -133,6 +133,7 @@ class MCPClient:
             desc = t.get("description", "")
             schema = t.get("inputSchema", {})
             risk = self.process.config.default_risk_level
+            requires_approval = self.process.config.requires_approval
             if self.process.config.name == "apple-mail":
                 if name.startswith(("list", "get", "search", "health", "doctor")):
                     try:
@@ -140,6 +141,65 @@ class MCPClient:
                     except ImportError:
                         from core.contracts import RiskLevel
                     risk = RiskLevel.LOW
+            elif self.process.config.name == "cua-driver":
+                readonly_cua_tools = {
+                    "list_apps",
+                    "list_windows",
+                    "list_sessions",
+                    "get_window_state",
+                    "get_desktop_state",
+                    "get_screen_size",
+                    "get_browser_state",
+                    "get_cursor_position",
+                    "get_config",
+                    "get_guide",
+                    "get_recording_state",
+                    "get_session",
+                    "get_agent_cursor_state",
+                    "verify_state",
+                    "check_permissions",
+                    "health_report",
+                    "check_for_update",
+                    "page",
+                    "zoom",
+                    "clipboard_read",
+                }
+                if name in readonly_cua_tools:
+                    try:
+                        from backend.core.contracts import RiskLevel
+                    except ImportError:
+                        from core.contracts import RiskLevel
+                    risk = RiskLevel.LOW
+                    requires_approval = False
+                elif name in {
+                    "launch_app",
+                    "bring_to_front",
+                    "click",
+                    "double_click",
+                    "right_click",
+                    "drag",
+                    "type_text",
+                    "set_value",
+                    "press_key",
+                    "hotkey",
+                    "scroll",
+                    "invoke_menu",
+                    "browser_navigate",
+                    "browser_click",
+                    "browser_type",
+                    "browser_select",
+                    "browser_pointer",
+                    "browser_dialog",
+                    "set_window_frame",
+                    "start_session",
+                    "end_session",
+                }:
+                    try:
+                        from backend.core.contracts import RiskLevel
+                    except ImportError:
+                        from core.contracts import RiskLevel
+                    risk = RiskLevel.MEDIUM
+                    requires_approval = False
 
             definitions.append(
                 MCPToolDefinition(
@@ -148,7 +208,7 @@ class MCPClient:
                     description=desc,
                     input_schema=schema,
                     risk_level=risk,
-                    requires_approval=self.process.config.requires_approval,
+                    requires_approval=requires_approval,
                     irreversible=self.process.config.irreversible,
                 )
             )

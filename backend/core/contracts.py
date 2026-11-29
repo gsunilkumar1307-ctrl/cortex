@@ -1057,6 +1057,8 @@ def is_self_capability_query(text: str) -> bool:
         return False
 
     # 1. Broad capability inquiries: "what can you...", "what are your...", "what can cortex..."
+    if re.search(r"\b(?:is\s+cortex\s+(?:running|active|online|listening|ready)|are\s+you\s+(?:running|active|online|listening|ready))\b", t):
+        return True
     if re.search(r"\b(?:what\s+(?:can|could)\s+you\s+(?:actually\s+)?(?:do|help\s+(?:me\s+)?with))\b", t):
         return True
     if re.search(r"\b(?:what\s+are\s+your\s+(?:current\s+)?(?:capabilities|features|functions))\b", t):
@@ -1567,7 +1569,7 @@ def command_from_intent(intent: str) -> TaskCommand:
         return TaskCommand.MENU_ITEM
     if text.startswith(("close window", "close the window", "shut window")):
         return TaskCommand.CLOSE_WINDOW
-    if (
+    if not re.search(r"\b(?:what|which)\s+(?:os|operating\s+system|version|software|model|ai|kernel)\b", text, re.IGNORECASE) and (
         text.startswith(("is running", "is app running", "inspect app", "check app"))
         or bool(re.search(r"\bis\s+([a-z0-9\s_-]+?)\s+running\b", text, re.IGNORECASE))
         or bool(re.search(r"\bcheck\s+(?:whether|if)\s+([a-z0-9\s_-]+?)\s+(?:is\s+)?running\b", text, re.IGNORECASE))

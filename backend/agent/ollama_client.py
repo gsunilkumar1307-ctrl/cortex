@@ -430,11 +430,16 @@ class OllamaModel:
             options["temperature"] = float(gen_cfg["temperature"])
         else:
             options["temperature"] = 0.2
+        max_tok = gen_cfg.get("max_output_tokens") if "max_output_tokens" in gen_cfg else gen_cfg.get("num_predict")
+        if max_tok is not None:
+            options["num_predict"] = int(max_tok)
+
+        use_stream = not bool(tools)
 
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
-            "stream": False,
+            "stream": use_stream,
             "think": False,  # Native Ollama suppression of internal reasoning
             "keep_alive": "1h",  # Pin model in unified memory to prevent repeated cold loads
             "options": options,
@@ -453,9 +458,55 @@ class OllamaModel:
             headers={"Content-Type": "application/json"},
         )
 
+        resp = None
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            # Configure bounded socket timeout if cancel_check provided
+            cancel_fn = req_opts.get("cancel_check")
+            sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            if sock is not None and cancel_fn is not None:
+                try:
+                    sock.settimeout(0.5)
+                except Exception:
+                    pass
+
+            if not use_stream:
                 data = json.loads(resp.read().decode("utf-8"))
+            else:
+                deadline = time.monotonic() + timeout
+                chunks: list[str] = []
+                last_chunk: dict[str, Any] = {}
+                while True:
+                    if cancel_fn and cancel_fn():
+                        raise InterruptedError("Inference cancelled by user.")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Local Ollama inference timed out while generating response.")
+                    try:
+                        raw_line = resp.readline()
+                    except (socket.timeout, TimeoutError):
+                        if cancel_fn and cancel_fn():
+                            raise InterruptedError("Inference cancelled by user.")
+                        continue
+                    if not raw_line:
+                        break
+                    try:
+                        chunk = json.loads(raw_line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    last_chunk = chunk
+                    piece = chunk.get("message", {}).get("content", "")
+                    if piece:
+                        chunks.append(piece)
+                    if chunk.get("done"):
+                        break
+                data = dict(last_chunk)
+                data["message"] = {"role": "assistant", "content": "".join(chunks)}
+        except InterruptedError:
+            raise
+        except socket.timeout as st_err:
+            raise TimeoutError("Local Ollama inference timed out while generating response.") from st_err
+        except TimeoutError:
+            raise
         except urllib.error.HTTPError as http_err:
             if http_err.code == 404:
                 raise OllamaModelNotFoundError(
@@ -468,6 +519,8 @@ class OllamaModel:
             except Exception:
                 pass
             raise RuntimeError(f"Ollama inference HTTP {http_err.code}: {err_body}") from http_err
+        except socket.timeout as st_err:
+            raise TimeoutError("Local Ollama streaming inference timed out.") from st_err
         except urllib.error.URLError as url_err:
             reason = getattr(url_err, "reason", None)
             if isinstance(reason, socket.timeout) or "timed out" in str(reason).lower():
@@ -477,6 +530,12 @@ class OllamaModel:
             ) from url_err
         except Exception as exc:
             raise RuntimeError(f"Ollama inference error: {exc}") from exc
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
         msg_obj = data.get("message", {})
         raw_text = msg_obj.get("content", "")
@@ -509,6 +568,10 @@ class OllamaModel:
         else:
             options["temperature"] = 0.2
 
+        max_tok = gen_cfg.get("max_output_tokens") if "max_output_tokens" in gen_cfg else gen_cfg.get("num_predict")
+        if max_tok is not None:
+            options["num_predict"] = int(max_tok)
+
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
@@ -527,9 +590,24 @@ class OllamaModel:
 
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                cancel_fn = req_opts.get("cancel_check")
+                sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                if sock is not None and cancel_fn is not None:
+                    try:
+                        sock.settimeout(0.5)
+                    except Exception:
+                        pass
+
                 in_think_block = False
                 while True:
-                    raw_line = resp.readline()
+                    if cancel_fn and cancel_fn():
+                        break
+                    try:
+                        raw_line = resp.readline()
+                    except (socket.timeout, TimeoutError):
+                        if cancel_fn and cancel_fn():
+                            break
+                        continue
                     if not raw_line:
                         break
                     try:
@@ -552,6 +630,8 @@ class OllamaModel:
                             yield content
                     except Exception:
                         continue
+        except socket.timeout as st_err:
+            raise TimeoutError("Local Ollama streaming inference timed out.") from st_err
         except urllib.error.URLError as url_err:
             reason = getattr(url_err, "reason", None)
             if isinstance(reason, socket.timeout) or "timed out" in str(reason).lower():

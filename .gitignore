@@ -29,3 +29,7 @@ apps/desktop/src.phase0_baseline/
 !apps/desktop/public/*.png
 backend/native/cortex_screen_helper
 !backend/native/cortex_screen_helper.swift
+
+*.sqlite
+*.pem
+*.crt

@@ -8,13 +8,24 @@ with protection against imitation/phishing domains and integration with Playwrig
 
 from __future__ import annotations
 
+from enum import Enum
 import locale
 import os
 import re
+import socket
 from typing import Any
 from urllib.parse import urlparse
 
 from backend.mcp.playwright_policy import PlaywrightSecurityPolicy
+
+
+class TargetType(str, Enum):
+    APPLICATION = "APPLICATION"
+    WEBSITE = "WEBSITE"
+    URL = "URL"
+    SEARCH_QUERY = "SEARCH_QUERY"
+    AMBIGUOUS = "AMBIGUOUS"
+    NOT_FOUND = "NOT_FOUND"
 
 
 class WebsiteResolver:
@@ -105,6 +116,10 @@ class WebsiteResolver:
         clean = re.sub(r"^(?:the\s+|official\s+|visit\s+|open\s+|go\s+to\s+)", "", raw).strip()
         clean = re.sub(r"\s+(?:website|site|portal|homepage|home)$", "", clean).strip()
 
+        # Reject misleading/lookalike URLs (userinfo @ spoofing or punycode xn-- homograph domains)
+        if "@" in clean or "xn--" in clean:
+            return False, "", clean, f"Blocked potentially misleading or lookalike destination '{site_query}'"
+
         # 1. If explicit URL given
         if clean.startswith("http://") or clean.startswith("https://"):
             ok, canon_u, err = self.policy.validate_url(clean)
@@ -114,8 +129,9 @@ class WebsiteResolver:
             name = parsed.netloc.replace("www.", "").split(".")[0]
             return True, canon_u, name, None
 
-        # 2. If domain format (e.g. 'amazon.in', 'flipkart.com', 'wikipedia.org', 'notion.so')
-        if re.search(r"\b[a-zA-Z0-9_\-]+\.(?:com|org|io|net|in|co\.in|co\.uk|gov|edu|dev|so|ai|app)\b", clean):
+        # 2. If domain format (any valid hostname with TLD, e.g. 'example.com', 'cua.ai', 'docs.python.org')
+        domain_match = re.match(r"^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(/.*)?$", clean)
+        if domain_match:
             target = f"https://{clean}"
             ok, canon_u, err = self.policy.validate_url(target)
             if not ok:
@@ -149,24 +165,68 @@ class WebsiteResolver:
                     if ok:
                         return True, canon_u, key, None
 
-        # 5. General resolution fallback: construct https://www.<clean>.com
-        # Do not resolve common stopwords, search verbs, or multi-word queries to synthetic domains
-        stopwords = {
-            "search", "for", "and", "the", "a", "an", "in", "on", "at", "to", "of", "with",
-            "find", "look", "get", "show", "open", "go", "visit", "browse", "navigate",
-            "hub", "macbook", "laptop", "product", "item", "buy", "price", "me", "how", "what", "where"
-        }
-        clean_tokens = clean.split()
-        if len(clean_tokens) <= 2:
-            clean_domain_name = re.sub(r"[^a-zA-Z0-9_\-]", "", clean_tokens[0] if clean_tokens else "")
-            if clean_domain_name and clean_domain_name not in stopwords:
-                general_target = f"https://www.{clean_domain_name}.com"
-                ok, canon_u, err = self.policy.validate_url(general_target)
-                if ok:
-                    return True, canon_u, clean_domain_name, None
-
+        # 5. Never fabricate domains or treat DNS resolution as proof of brand ownership.
+        # Unknown single-word or multi-word names fail closed so Cortex can clarify or search.
         err_detail = f": {err}" if err else ""
         return False, "", clean, f"Could not securely resolve official website for '{site_query}'{err_detail}"
+
+    def resolve_target(self, user_request: str, app_discovery: Any = None) -> dict[str, Any]:
+        """
+        Unified target resolver: classifies a natural-language target into
+        APPLICATION, WEBSITE, URL, SEARCH_QUERY, AMBIGUOUS, or NOT_FOUND.
+        """
+        raw = (user_request or "").strip()
+        if not raw:
+            return {"target_type": TargetType.NOT_FOUND, "message": "Empty request."}
+
+        cleaned = re.sub(r"^(?:open|launch|start|visit|go\s+to|browse\s+to|navigate\s+to)\s+", "", raw, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"\s+(?:app|application)$", "", cleaned, flags=re.IGNORECASE).strip()
+
+        # 1. Explicit URL
+        if cleaned.startswith("http://") or cleaned.startswith("https://"):
+            ok, canon_u, name, err = self.resolve_website(cleaned)
+            if ok:
+                return {"target_type": TargetType.URL, "url": canon_u, "name": name, "message": f"Resolved URL {canon_u}"}
+            return {"target_type": TargetType.NOT_FOUND, "url": cleaned, "message": err or "Invalid URL."}
+
+        # 2. Explicit bare domain
+        if re.match(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/.*)?$", cleaned):
+            ok, canon_u, name, err = self.resolve_website(cleaned)
+            if ok:
+                return {"target_type": TargetType.WEBSITE, "url": canon_u, "name": name, "message": f"Resolved domain {canon_u}"}
+            return {"target_type": TargetType.NOT_FOUND, "url": cleaned, "message": err or "Invalid domain."}
+
+        # 3. Search query intent
+        if re.match(r"^(?:search\s+for|search|find\s+info|look\s+up|research)\s+", raw, flags=re.IGNORECASE):
+            q = re.sub(r"^(?:search\s+for|search|find\s+info|look\s+up|research)\s+", "", raw, flags=re.IGNORECASE).strip()
+            return {"target_type": TargetType.SEARCH_QUERY, "query": q, "message": f"Search query: {q}"}
+
+        # 4. Dynamic installed application discovery (unless explicitly asking for a website)
+        explicit_site = bool(re.search(r"\b(?:website|site|portal|homepage)\b", raw, flags=re.IGNORECASE))
+        if app_discovery is not None and not explicit_site:
+            app_res = app_discovery.resolve(cleaned)
+            if app_res.get("status") == "resolved":
+                return {
+                    "target_type": TargetType.APPLICATION,
+                    "app_name": app_res["app_name"],
+                    "bundle_id": app_res.get("bundle_id"),
+                    "path": app_res.get("path"),
+                    "is_installed": True,
+                    "message": app_res.get("message", ""),
+                }
+            if app_res.get("status") == "ambiguous":
+                return {
+                    "target_type": TargetType.AMBIGUOUS,
+                    "candidates": app_res.get("candidates", []),
+                    "message": app_res.get("message", ""),
+                }
+
+        # 5. Website name resolution
+        ok, canon_u, name, err = self.resolve_website(cleaned)
+        if ok:
+            return {"target_type": TargetType.WEBSITE, "url": canon_u, "name": name, "message": f"Resolved website {canon_u}"}
+
+        return {"target_type": TargetType.NOT_FOUND, "query": cleaned, "message": err or f"Target '{cleaned}' not found."}
 
     def get_search_locators(self, site_name: str = "") -> list[str]:
         """

@@ -168,6 +168,20 @@ class MCPToolAdapter(BaseTool):
                     duration_ms=duration_ms,
                 )
 
+            raw_sc = (result.raw_response or {}).get("structuredContent") if isinstance(result.raw_response, dict) else None
+            if isinstance(raw_sc, dict) and raw_sc.get("status") == "refused":
+                refusal = raw_sc.get("refusal") or {}
+                refusal_code = refusal.get("code") or "MCPRefused"
+                refusal_msg = refusal.get("message") or result.get_text_content() or "MCP tool refused action."
+                return ExecutionResult(
+                    step_id=step_id,
+                    ok=False,
+                    message=refusal_msg,
+                    data={"raw": result.raw_response, "refusal": refusal},
+                    error=refusal_code,
+                    duration_ms=duration_ms,
+                )
+
             output_text = result.get_text_content()
             return ExecutionResult(
                 step_id=step_id,

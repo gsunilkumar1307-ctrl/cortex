@@ -151,9 +151,18 @@ class MCPRegistryBridge:
                 self._registered_aliases[direct_name] = defn.server_name
 
             # Map primary Cortex browser execution aliases to agent-browser
+            # Preserve native BrowserTool (CUA-backed) when cua-driver is active (direct socket or MCP)
+            try:
+                from backend.capabilities.cua_client import DirectCuaClient
+                direct_cua_active = DirectCuaClient().is_available()
+            except Exception:
+                direct_cua_active = False
+            cua_srv = getattr(self.manager, "_servers", {}).get("cua-driver")
+            cua_active = direct_cua_active or bool(cua_srv and getattr(cua_srv.config, "enabled", False) and getattr(cua_srv.status, "value", "") == "connected")
             if defn.name == "agent_browser_open":
-                browser_adapter = self._create_adapter(defn, "browser_tool")
-                self.tool_registry.register_instance("browser_tool", browser_adapter)
+                if not cua_active:
+                    browser_adapter = self._create_adapter(defn, "browser_tool")
+                    self.tool_registry.register_instance("browser_tool", browser_adapter)
                 nav_adapter = self._create_adapter(defn, "mcp_browser_navigate")
                 self.tool_registry.register_instance("mcp_browser_navigate", nav_adapter)
             elif defn.name == "agent_browser_snapshot":
@@ -170,7 +179,9 @@ class MCPRegistryBridge:
                 self.tool_registry.register_instance("mcp_browser_close", close_adapter)
 
         # 6. For Playwright MCP (legacy fallback if enabled), register browser_tool
-        if defn.server_name == "playwright" and defn.name == "browser_navigate":
+        cua_srv = getattr(self.manager, "_servers", {}).get("cua-driver")
+        cua_active = bool(cua_srv and getattr(cua_srv.config, "enabled", False) and getattr(cua_srv.status, "value", "") == "connected")
+        if defn.server_name == "playwright" and defn.name == "browser_navigate" and not cua_active:
             browser_adapter = self._create_adapter(defn, "browser_tool")
             self.tool_registry.register_instance("browser_tool", browser_adapter)
 
